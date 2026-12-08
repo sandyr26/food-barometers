@@ -5,7 +5,7 @@ import { api } from '../api';
 import { loadNarration, preloadNarration } from '../narration';
 import BackButton from '../components/BackButton';
 import { MascotPanel, NextButton, PresetChoices, QuestionCard, SurveyPageLayout } from '../components/SurveyLayout';
-import { DayTimeline, IntakeBlock } from '../components/IntakeGuide';
+import { DayTimeline, IntakeBlock, IntakeDaypartSummary, IntakeDecision } from '../components/IntakeGuide';
 import { VoiceReplyControls, VoiceTranscriptCard } from '../components/VoiceReply';
 import { emptyLevels } from '../hooks/useVoiceRecorder';
 import { daySegmentFor, daySegmentOrder, laterSegment } from '../daySegment';
@@ -19,9 +19,13 @@ import {
   RECALL_ENABLED,
   RECALL_MUSIC_MS,
   RECALL_PAUSE_MS,
-  activityNone,
   endThanksSpeech,
   intakeFields,
+  intakeFoodDetailsFollowUp,
+  intakeFoodDetailsFormPrompt,
+  intakeFoodDetailsQuestion,
+  intakePhaseFollowUpQuestion,
+  intakePhaseGateQuestion,
   parentRoleNames,
   recallConcentrationScript,
   recallInviteSpeech,
@@ -37,24 +41,26 @@ import {
   answerableFields,
   applyExtraction,
   emptyIntake,
+  foodFieldsForDetails,
   intakeHasContent,
   intakeStageOf,
   intakeText,
   isFoodField,
+  isWaterOnlyIntake,
+  needsFoodDetailsDecision,
   pendingField,
   settleField,
   skipField,
   skipPending,
   stageForField,
   stageIntros,
-  stageQuestion,
   stageSpeech,
   visibleFields,
   withField,
 } from '../intakeFlow';
 import type { IntakeEntry, IntakeExtraction, IntakeOutcome, IntakeStage } from '../intakeFlow';
 import { beginSurvey, flushSurveys, initSurveySync, recordSurvey, subscribeSurveySync } from '../surveySync';
-import type { SurveyPatch, SyncStatus } from '../surveySync';
+import type { IntakeDecisionRecord, SurveyPatch, SyncStatus } from '../surveySync';
 
 type FlowPhase = 'questions' | 'intake' | 'saving' | 'complete';
 
@@ -108,12 +114,14 @@ interface HistoryEntry {
   transcript: string;
   intakes: IntakeEntry[];
   currentIntake: IntakeEntry;
+  intakeDecisions: IntakeDecisionRecord[];
   dayPhase: DaySegmentKey;
-  awaitingAnotherIntake: boolean;
+  awaitingIntakeDecision: boolean;
+  foodDetailDrafts: Partial<Record<'solids' | 'drinks', string>>;
   aiTurns: AiTurn[];
 }
 
-interface PendingActivityAcknowledgment {
+interface PendingIntakeAcknowledgment {
   entry: IntakeEntry;
   askForAnother: boolean;
   question: string;
@@ -131,19 +139,18 @@ const stepIndexById = new Map(surveySteps.map((step, index) => [step.id, index])
 const blankAnswer = (): RecordedAnswer => ({ text: '', mode: 'skipped', selections: {} });
 const emptyOccupations = (): Occupations => Object.fromEntries(parentRoleNames.map(role => [role, { occupation: '', notWorking: false }]));
 const emptyPairRows = (): PairRow[] => [{ item: '', reason: '' }];
-const activityAcknowledgmentSpeech = (entry: IntakeEntry): string | undefined => {
-  const activities = Array.isArray(entry.fields.activities)
-    ? entry.fields.activities
-    : entry.fields.activities ? [entry.fields.activities] : [];
-  if (activities.length === 0) return undefined;
-  if (activities.includes(activityNone)) return 'D’accord, j’ai noté que tu ne faisais rien d’autre.';
-  const answer = activities.map(value => `${value.charAt(0).toLowerCase()}${value.slice(1)}`).join(' et ');
-  return `D’accord, j’ai noté : ${answer}.`;
-};
+const intakeAcknowledgmentSpeech = 'D’accord, c’est noté : une prise enregistrée.';
 const answeredPairs = (rows: PairRow[]) => rows.map(row => ({ item: row.item.trim(), reason: row.reason.trim() })).filter(row => row.item || row.reason);
 const pairsText = (rows: PairRow[]) => answeredPairs(rows).map(row => (row.reason ? `${row.item} : ${row.reason}` : row.item)).join('\n');
 const serializeStep = (surveyStep: SurveyStep, answer: RecordedAnswer) => ({ id: surveyStep.id, number: surveyStep.number, question: surveyStep.text, ...answer });
-const serializeIntake = (entry: IntakeEntry, index: number, ai: boolean) => ({ intake: index + 1, text: intakeText(entry), mode: ai ? 'ai' : 'form', fields: entry.fields, skipped: entry.skipped, heard: entry.heard, turns: entry.turns });
+const serializeIntake = (entry: IntakeEntry, index: number, ai: boolean) => ({ intake: index + 1, text: intakeText(entry), mode: ai ? 'ai' : 'form', fields: entry.fields, skipped: entry.skipped, heard: entry.heard, turns: entry.turns, foodDetailsDecision: entry.foodDetailsDecision });
+const intakePhaseOf = (entry: IntakeEntry) => entry.phase ?? daySegmentFor(entry.fields.time) ?? 'early';
+const intakeSummary = (entry: IntakeEntry) => [entry.fields.solids, entry.fields.drinks]
+  .flatMap(value => Array.isArray(value) ? value : [value ?? ''])
+  .flatMap(value => value.split(/\s*[|,;]\s*/))
+  .map(value => value.trim())
+  .filter(value => value && value.toLowerCase() !== 'rien')
+  .join(' | ');
 
 const findNextStep = (from: number, answers: RecordedAnswer[]) => {
   const get = (id: string) => {
@@ -217,12 +224,15 @@ const VoiceSurveyPage: React.FC<VoiceSurveyPageProps> = ({ authToken, selectedMa
   const [responses, setResponses] = useState<RecordedAnswer[]>(() => surveySteps.map(blankAnswer));
   const [intakes, setIntakes] = useState<IntakeEntry[]>([]);
   const [currentIntake, setCurrentIntake] = useState<IntakeEntry>(emptyIntake);
+  const [intakeDecisions, setIntakeDecisions] = useState<IntakeDecisionRecord[]>([]);
   const [dayPhase, setDayPhase] = useState<DaySegmentKey>('early');
-  const [awaitingAnotherIntake, setAwaitingAnotherIntake] = useState(false);
-  const [pendingActivityAcknowledgment, setPendingActivityAcknowledgment] = useState<PendingActivityAcknowledgment | null>(null);
+  const [selectedIntakeIndex, setSelectedIntakeIndex] = useState<number | null>(null);
+  const [awaitingIntakeDecision, setAwaitingIntakeDecision] = useState(false);
+  const [pendingIntakeAcknowledgment, setPendingIntakeAcknowledgment] = useState<PendingIntakeAcknowledgment | null>(null);
   const [intakeHeard, setIntakeHeard] = useState('');
   // What is typed for each question of the occasion before it is validated.
   const [intakeDrafts, setIntakeDrafts] = useState<Partial<Record<IntakeFieldId, string>>>({});
+  const [foodDetailDrafts, setFoodDetailDrafts] = useState<Partial<Record<'solids' | 'drinks', string>>>({});
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
@@ -254,28 +264,43 @@ const VoiceSurveyPage: React.FC<VoiceSurveyPageProps> = ({ authToken, selectedMa
   const intakeStage = intakeStageOf(currentIntake);
   const pendingIntakeField = pendingField(currentIntake);
   const intakeSegment = laterSegment(dayPhase, daySegmentFor(currentIntake.fields.time ?? intakes.at(-1)?.fields.time));
-  const intakesInPhase = intakes.filter(entry => (entry.phase ?? daySegmentFor(entry.fields.time) ?? 'early') === intakeSegment);
+  const intakesInPhase = intakes.filter(entry => intakePhaseOf(entry) === intakeSegment);
   const recordedInPhase = intakesInPhase.length;
-  const recordedSummaries = intakesInPhase.map(entry => [entry.fields.solids, entry.fields.drinks]
-    .flatMap(value => Array.isArray(value) ? value : [value ?? ''])
-    .flatMap(value => value.split(/\s*[|,;]\s*/))
-    .map(value => value.trim())
-    .filter(value => value && value.toLowerCase() !== 'rien')
-    .join(' | '))
-    .filter(Boolean);
-  const anotherIntakeQuestion = `${recordedInPhase} ${recordedInPhase === 1 ? 'prise enregistrée' : 'prises enregistrées'}${recordedSummaries.length > 0 ? ` : ${recordedSummaries.join(' ; ')}` : ''}. Est-ce que tu as mangé ou bu autre chose ?`;
+  const selectedIntake = selectedIntakeIndex === null ? undefined : intakes[selectedIntakeIndex];
+  const selectedIntakePhase = selectedIntake ? intakePhaseOf(selectedIntake) : undefined;
+  const awaitingFoodDetailsDecision = currentIntake.foodDetailsDecision === 'pending';
+  const awaitingYesNoDecision = awaitingIntakeDecision || awaitingFoodDetailsDecision;
+  const recordedSummaries = intakesInPhase.map(intakeSummary).filter(Boolean);
+  const intakeDecisionQuestion = recordedInPhase === 0
+    ? intakePhaseGateQuestion[intakeSegment]
+    : intakePhaseFollowUpQuestion[intakeSegment];
   // Guided start of the recall (music, calm-down script, invitation to click on the rising sun) before the first answer.
   const prepActive = phase === 'intake' && aiEnabled && isFirstIntake && intakeStage.kind === 'opening' && currentIntake.heard.length === 0 && !recallPrepDone;
   const prepInvited = prepActive && ['invite', 'waiting', 'blinking'].includes(recallStep);
+  const stageQuestionGroups = phase === 'questions' && step.readOptions;
+  const optionGroupsToRead = stageQuestionGroups ? step.groups : [];
   let currentQuestion = stepSpeech(step);
   if (phase === 'intake') {
     currentQuestion = prepActive
       ? ''
-      : pendingActivityAcknowledgment?.question
-        ?? (awaitingAnotherIntake ? anotherIntakeQuestion : stageSpeech(currentIntake, recordedInPhase === 0, intakeSegment));
+      : pendingIntakeAcknowledgment?.question
+        ?? (awaitingFoodDetailsDecision
+          ? intakeFoodDetailsQuestion
+          : awaitingIntakeDecision
+            ? intakeDecisionQuestion
+            : !aiEnabled && currentIntake.foodDetailsDecision === 'yes'
+              ? intakeFoodDetailsFormPrompt
+              : stageSpeech(currentIntake, recordedInPhase === 0, intakeSegment));
   }
+  const questionAudioText = [
+    stageQuestionGroups
+      ? [step.intro, step.text].filter(Boolean).join(' ')
+      : step.spokenText
+        ? stepSpeech(step, step.spokenText)
+        : currentQuestion,
+    step.spokenHint,
+  ].filter(Boolean).join(' ');
   const voiceMascot = selectedMascot;
-  const optionsToRead = phase === 'questions' && step.readOptions ? step.groups[0]?.options ?? [] : [];
 
   // Says each option in turn and highlights it while it is spoken; resolves false when interrupted.
   const readOptionsAloud = async (labels: string[], signal: AbortSignal) => {
@@ -297,8 +322,36 @@ const VoiceSurveyPage: React.FC<VoiceSurveyPageProps> = ({ authToken, selectedMa
       setHighlightedOption(undefined);
     }
   };
-  const optionsReaderRef = useRef({ optionsToRead, readOptionsAloud });
-  optionsReaderRef.current = { optionsToRead, readOptionsAloud };
+  const readOptionGroupsAloud = async (groups: typeof optionGroupsToRead, signal: AbortSignal, failureMessage: string) => {
+    try {
+      for (const group of groups) {
+        if (group.question) {
+          const audio = await loadNarration(group.question, 'fr', voiceMascot, authToken, signal);
+          if (signal.aborted) return false;
+          const played = await new Promise<boolean>(resolve => {
+            const onAbort = () => resolve(false);
+            const finish = (didPlay: boolean) => {
+              signal.removeEventListener('abort', onAbort);
+              resolve(didPlay);
+            };
+            signal.addEventListener('abort', onAbort, { once: true });
+            playBlob(audio, audioRef, () => finish(true), () => finish(false));
+          });
+          if (!played) {
+            if (!signal.aborted) setError(failureMessage);
+            return false;
+          }
+        }
+        if (!(await readOptionsAloud(group.options, signal))) return false;
+      }
+      return !signal.aborted;
+    } catch (caught) {
+      if (!signal.aborted) setError(speechFailureMessage(caught, failureMessage));
+      return false;
+    }
+  };
+  const optionsReaderRef = useRef({ optionGroupsToRead, readOptionGroupsAloud });
+  optionsReaderRef.current = { optionGroupsToRead, readOptionGroupsAloud };
 
   useEffect(() => {
     initSurveySync();
@@ -312,7 +365,7 @@ const VoiceSurveyPage: React.FC<VoiceSurveyPageProps> = ({ authToken, selectedMa
       setConversationState('listening');
       return;
     }
-    if (!currentQuestion) {
+    if (!questionAudioText) {
       speechCleanupRef.current();
       return;
     }
@@ -322,18 +375,21 @@ const VoiceSurveyPage: React.FC<VoiceSurveyPageProps> = ({ authToken, selectedMa
     let cancelled = false;
 
     const requestQuestionAudio = async () => {
-      const { optionsToRead: labels, readOptionsAloud: readLabels } = optionsReaderRef.current;
+      const { optionGroupsToRead: groups, readOptionGroupsAloud: readGroupsAloud } = optionsReaderRef.current;
       try {
-        labels.forEach(label => preloadNarration(label, 'fr', voiceMascot, authToken));
-        const audio = await loadNarration(currentQuestion, 'fr', voiceMascot, authToken, controller.signal);
+        groups.forEach(group => {
+          if (group.question) preloadNarration(group.question, 'fr', voiceMascot, authToken);
+          group.options.forEach(label => preloadNarration(label, 'fr', voiceMascot, authToken));
+        });
+        const audio = await loadNarration(questionAudioText, 'fr', voiceMascot, authToken, controller.signal);
         if (cancelled) return;
         setIsLoadingNarration(false);
         const afterQuestion = () => {
-          if (labels.length === 0) {
+          if (groups.length === 0) {
             setConversationState('listening');
             return;
           }
-          void readLabels(labels, controller.signal).then(finished => {
+          void readGroupsAloud(groups, controller.signal, 'La synthèse vocale a échoué. Tu peux lire la question et répondre.').then(finished => {
             if (finished) setConversationState('listening');
           });
         };
@@ -360,7 +416,7 @@ const VoiceSurveyPage: React.FC<VoiceSurveyPageProps> = ({ authToken, selectedMa
     };
 
     return () => speechCleanupRef.current();
-  }, [aiEnabled, authToken, currentQuestion, voiceMascot]);
+  }, [aiEnabled, authToken, questionAudioText, voiceMascot]);
 
   useEffect(() => {
     if (!aiEnabled) return;
@@ -705,54 +761,112 @@ const VoiceSurveyPage: React.FC<VoiceSurveyPageProps> = ({ authToken, selectedMa
     <DayTimeline
       active={intakeSegment}
       selectable={prepActive ? 'early' : undefined}
+      intakes={intakes}
+      selectedIntakeIndex={selectedIntakeIndex ?? undefined}
       // The early-morning tab blinks as soon as the child is invited to click on the sun, then the tab of the current moment.
       blinking={prepActive ? (prepInvited ? 'early' : undefined) : intakeSegment}
       onSelect={() => setRecallPrepDone(true)}
+      onSelectDaypart={(_phase, index) => setSelectedIntakeIndex(current => current === index ? null : index)}
+      onSelectIntake={index => setSelectedIntakeIndex(current => current === index ? current : index)}
     />
   );
+
+  const selectedDaypartSummary = selectedIntake && selectedIntakePhase ? (
+    <IntakeDaypartSummary
+      phase={selectedIntakePhase}
+      summary={intakeSummary(selectedIntake)}
+    />
+  ) : null;
+
+  const selectedIntakeDecision = () => awaitingIntakeDecision ? (
+    <IntakeDecision
+      phase={intakeSegment}
+      recorded={recordedInPhase}
+      recordedSummaries={recordedSummaries}
+      question={intakeDecisionQuestion}
+      busy={busy}
+      onYes={() => handleIntakeDecision('yes')}
+      onNo={() => handleIntakeDecision('no')}
+    />
+  ) : null;
 
   // The form is its own checklist: every field carries its icon and the validated question.
   const renderIntakeForm = () => (
     <>
       {intakeTimeline()}
-      <div style={styles.presetCard}>
-        <p style={styles.presetHeading}>Décris cette prise alimentaire.</p>
-        {intakeFields.map(field => {
-          const value = currentIntake.fields[field.id];
-          if (field.kind === 'text') {
-            return (
-              <label key={field.id} style={styles.fieldLabel}>{field.icon} {field.question}
-                <input style={styles.textInput} value={typeof value === 'string' ? value : ''} onChange={event => updateIntakeField(field.id, event.target.value)} />
+      {selectedIntake ? (
+        <>
+          {selectedDaypartSummary}
+          {selectedIntakeDecision()}
+        </>
+      ) : awaitingIntakeDecision ? (
+        selectedIntakeDecision()
+      ) : (
+          <div style={styles.presetCard}>
+            <p style={styles.presetHeading}>{currentIntake.foodDetailsDecision === 'yes' ? intakeFoodDetailsFormPrompt : 'Décris cette prise alimentaire.'}</p>
+            {intakeFields.map(field => {
+              const value = currentIntake.fields[field.id];
+              if (field.kind === 'text') {
+                return (
+                  <label key={field.id} style={styles.fieldLabel}>{field.icon} {field.question}
+                    <input style={styles.textInput} value={typeof value === 'string' ? value : ''} onChange={event => updateIntakeField(field.id, event.target.value)} />
+                  </label>
+                );
+              }
+              const values = Array.isArray(value) ? value : (value ? [value] : []);
+              return (
+                <div key={field.id} style={styles.fieldLabel}>
+                  <span>{field.icon} {field.question}</span>
+                  <PresetChoices name={`intake-${field.id}`} options={field.options ?? []} values={values} multiple={field.kind === 'multi'} onChange={chosen => updateIntakeField(field.id, field.kind === 'multi' ? chosen : (chosen[0] ?? ''))} />
+                </div>
+              );
+            })}
+            {currentIntake.foodDetailsDecision === 'yes' && foodFieldsForDetails(currentIntake).map(id => (
+              <label key={`food-detail-${id}`} style={styles.fieldLabel}>
+                {id === 'solids' ? 'Ajoute des détails sur ce que tu as mangé.' : 'Ajoute des détails sur ce que tu as bu.'}
+                <input
+                  style={styles.textInput}
+                  value={foodDetailDrafts[id] ?? ''}
+                  onChange={event => setFoodDetailDrafts(current => ({ ...current, [id]: event.target.value }))}
+                />
               </label>
-            );
-          }
-          const values = Array.isArray(value) ? value : (value ? [value] : []);
-          return (
-            <div key={field.id} style={styles.fieldLabel}>
-              <span>{field.icon} {field.question}</span>
-              <PresetChoices name={`intake-${field.id}`} options={field.options ?? []} values={values} multiple={field.kind === 'multi'} onChange={chosen => updateIntakeField(field.id, field.kind === 'multi' ? chosen : (chosen[0] ?? ''))} />
-            </div>
-          );
-        })}
-      </div>
+            ))}
+            {awaitingFoodDetailsDecision && (
+              <IntakeDecision
+                phase={intakeSegment}
+                recorded={0}
+                recordedSummaries={[]}
+                title={intakeFoodDetailsQuestion}
+                question={intakeFoodDetailsQuestion}
+                busy={busy}
+                onYes={() => handleFoodDetailsDecision('yes')}
+                onNo={() => handleFoodDetailsDecision('no')}
+              />
+            )}
+          </div>
+        )}
     </>
   );
 
   const renderIntakeAssistant = () => {
-    const displayedIntake = pendingActivityAcknowledgment?.entry ?? currentIntake;
+    const displayedIntake = pendingIntakeAcknowledgment?.entry ?? currentIntake;
     return (
       <>
         {intakeTimeline()}
-        {!prepActive && (
+        {selectedIntake
+          ? <>{selectedDaypartSummary}{selectedIntakeDecision()}</>
+          : !prepActive && (
           <div
-            aria-disabled={Boolean(pendingActivityAcknowledgment)}
-            style={pendingActivityAcknowledgment ? { pointerEvents: 'none' } : undefined}
+            aria-disabled={Boolean(pendingIntakeAcknowledgment)}
+            style={pendingIntakeAcknowledgment ? { pointerEvents: 'none' } : undefined}
           >
         <IntakeBlock
           phase={intakeSegment}
           recorded={recordedInPhase}
           recordedSummaries={recordedSummaries}
-          awaitingAnotherIntake={awaitingAnotherIntake}
+          awaitingDecision={awaitingYesNoDecision}
+          decisionTitle={awaitingFoodDetailsDecision ? 'Détails sur cette prise' : undefined}
+          decisionQuestion={awaitingFoodDetailsDecision ? intakeFoodDetailsQuestion : awaitingIntakeDecision ? intakeDecisionQuestion : undefined}
           fields={displayedIntake.fields}
           visible={visibleFields(displayedIntake)}
           active={answerableFields(displayedIntake)}
@@ -765,11 +879,12 @@ const VoiceSurveyPage: React.FC<VoiceSurveyPageProps> = ({ authToken, selectedMa
           onSubmitDraft={id => handleSubmitDraft(id)}
           onSkip={id => handleSkipIntakeField(id)}
           onConfirm={id => handleConfirmChoices(id)}
-          onAdd={() => awaitingAnotherIntake ? startAnotherIntake() : handleAddIntake()}
-          onNothing={() => handleNothingInPhase()}
-          addDisabled={busy || (!awaitingAnotherIntake && (Boolean(pendingField(currentIntake)) || !intakeHasContent(currentIntake)))}
-          nothingDisabled={busy || (!awaitingAnotherIntake && intakeHasContent(currentIntake))}
+          onAdd={() => awaitingFoodDetailsDecision ? handleFoodDetailsDecision('yes') : handleIntakeDecision('yes')}
+          onNothing={() => awaitingFoodDetailsDecision ? handleFoodDetailsDecision('no') : handleIntakeDecision('no')}
         />
+        {pendingIntakeAcknowledgment && (
+          <p role="status" style={styles.intakeAcknowledgment}>{pendingIntakeAcknowledgment.speech}</p>
+        )}
           </div>
         )}
       </>
@@ -802,11 +917,11 @@ const VoiceSurveyPage: React.FC<VoiceSurveyPageProps> = ({ authToken, selectedMa
     || (phase === 'questions' && step.ui === 'pairs' && answeredPairs(pairRows).length > 0)
   );
   if (phase === 'intake') hasCurrentAnswer = !aiEnabled && intakeHasContent(currentIntake);
-  const busy = conversationState === 'saving' || conversationState === 'thinking' || conversationState === 'recording' || Boolean(pendingActivityAcknowledgment);
+  const busy = conversationState === 'saving' || conversationState === 'thinking' || conversationState === 'recording' || Boolean(pendingIntakeAcknowledgment);
   const presetAnswers = renderPresetAnswers();
   const showTypedAnswer = phase === 'questions' && step.ui === 'text';
   const hasReplied = hasCurrentAnswer && !requiresRepeat;
-  let micLabel = awaitingAnotherIntake ? 'Réponds oui ou non' : hasCurrentAnswer && phase === 'questions' ? 'Compléter ou corriger' : 'Répondre';
+  let micLabel = awaitingYesNoDecision ? 'Réponds oui ou non' : hasCurrentAnswer && phase === 'questions' ? 'Compléter ou corriger' : 'Répondre';
   if (conversationState === 'recording') micLabel = 'Terminer l’enregistrement';
   if (isSendingVoice) micLabel = 'Envoi de la voix…';
 
@@ -950,16 +1065,17 @@ const VoiceSurveyPage: React.FC<VoiceSurveyPageProps> = ({ authToken, selectedMa
 
   const saveInBackground = (patch: SurveyPatch) => recordSurvey(patch);
 
-  const pushHistory = () => setHistory(current => [...current, { phase, questionIndex, selectedOptions, parentOccupations, pairRows, typedAnswer, transcript, intakes, currentIntake, dayPhase, awaitingAnotherIntake, aiTurns }]);
+  const pushHistory = () => setHistory(current => [...current, { phase, questionIndex, selectedOptions, parentOccupations, pairRows, typedAnswer, transcript, intakes, currentIntake, intakeDecisions, dayPhase, awaitingIntakeDecision, foodDetailDrafts, aiTurns }]);
 
   const finishIntakes = (finished: IntakeEntry[]) => {
     clearCurrentAnswer();
     setIntakeHeard('');
     setIntakes(finished);
     setCurrentIntake(emptyIntake());
+    setFoodDetailDrafts({});
     setDayPhase('early');
-    setAwaitingAnotherIntake(false);
-    setPendingActivityAcknowledgment(null);
+    setAwaitingIntakeDecision(false);
+    setPendingIntakeAcknowledgment(null);
     setPhase('questions');
     setQuestionIndex(stepIndexById.get('10') ?? 0);
   };
@@ -973,15 +1089,16 @@ const VoiceSurveyPage: React.FC<VoiceSurveyPageProps> = ({ authToken, selectedMa
     }
     setIntakes(finished);
     setCurrentIntake(emptyIntake());
+    setFoodDetailDrafts({});
     setDayPhase(intakeSegment);
-    setAwaitingAnotherIntake(askForAnother && aiEnabled);
-    setPendingActivityAcknowledgment(null);
+    setAwaitingIntakeDecision(askForAnother && aiEnabled);
+    setPendingIntakeAcknowledgment(null);
   };
   const completedIntakeRef = useRef(recordCompletedIntake);
   completedIntakeRef.current = recordCompletedIntake;
 
   useEffect(() => {
-    const pending = pendingActivityAcknowledgment;
+    const pending = pendingIntakeAcknowledgment;
     if (!pending) return;
     let cancelled = false;
     let finished = false;
@@ -1023,12 +1140,20 @@ const VoiceSurveyPage: React.FC<VoiceSurveyPageProps> = ({ authToken, selectedMa
       controller.abort();
       stopAudio(audioRef);
     };
-  }, [authToken, pendingActivityAcknowledgment, voiceMascot]);
+  }, [authToken, pendingIntakeAcknowledgment, voiceMascot]);
 
   const settleIntake = (entry: IntakeEntry, outcome: IntakeOutcome, askForAnother = false) => {
+    if (outcome !== 'endOfDay' && isWaterOnlyIntake(entry)) {
+      handleNothingInPhase();
+      return;
+    }
     if (outcome === 'clarify') {
       setCurrentIntake(entry);
       return;
+    }
+    if (outcome !== 'nothing' && outcome !== 'endOfDay' && needsFoodDetailsDecision(entry)) {
+      entry = { ...entry, foodDetailsDecision: 'pending' };
+      outcome = 'continue';
     }
     interruptNarration();
     pushHistory();
@@ -1039,14 +1164,14 @@ const VoiceSurveyPage: React.FC<VoiceSurveyPageProps> = ({ authToken, selectedMa
     }
     clearCurrentAnswer();
     if (outcome === 'complete') {
-      const acknowledgment = activityAcknowledgmentSpeech(entry);
-      if (askForAnother && aiEnabled && acknowledgment) {
-        setCurrentIntake(entry);
-        setPendingActivityAcknowledgment({
-          entry,
+      if (askForAnother && aiEnabled) {
+        const completedEntry = { ...entry, phase: intakeSegment };
+        setCurrentIntake(completedEntry);
+        setPendingIntakeAcknowledgment({
+          entry: completedEntry,
           askForAnother,
           question: currentQuestion,
-          speech: acknowledgment,
+          speech: intakeAcknowledgmentSpeech,
         });
         return;
       }
@@ -1156,13 +1281,15 @@ const VoiceSurveyPage: React.FC<VoiceSurveyPageProps> = ({ authToken, selectedMa
     pushHistory();
     interruptNarration();
     clearCurrentAnswer();
+    setSelectedIntakeIndex(null);
     setIntakeHeard('');
     setCurrentIntake(emptyIntake());
-    setAwaitingAnotherIntake(false);
+    setFoodDetailDrafts({});
+    setAwaitingIntakeDecision(false);
     setConversationState('listening');
   };
 
-  const sendAnotherIntakeDecision = async (audio: Blob) => {
+  const sendIntakeDecision = async (audio: Blob) => {
     if (!authToken) {
       setError('Ta session a expiré. Reconnecte-toi pour répondre.');
       setConversationState('listening');
@@ -1174,10 +1301,10 @@ const VoiceSurveyPage: React.FC<VoiceSurveyPageProps> = ({ authToken, selectedMa
     else if (audio.type.includes('mp4')) extension = 'mp4';
     else if (audio.type.includes('wav')) extension = 'wav';
     const formData = new FormData();
-    formData.append('audio', audio, `another-intake.${extension}`);
+    formData.append('audio', audio, `intake-decision.${extension}`);
     formData.append('language', 'fr');
     formData.append('mascot', voiceMascot);
-    formData.append('payload', JSON.stringify({ stage: 'anotherIntake', record: {}, fields: [] }));
+    formData.append('payload', JSON.stringify({ stage: awaitingFoodDetailsDecision ? 'foodDetailsDecision' : 'anotherIntake', record: {}, fields: [] }));
     setConversationState('thinking');
     setError('');
 
@@ -1186,9 +1313,11 @@ const VoiceSurveyPage: React.FC<VoiceSurveyPageProps> = ({ authToken, selectedMa
       const result = response.data as { transcript: string; decision: 'yes' | 'no' | 'unclear' };
       setIntakeHeard(result.transcript);
       if (result.decision === 'yes') {
-        startAnotherIntake();
+        if (awaitingFoodDetailsDecision) handleFoodDetailsDecision('yes');
+        else handleIntakeDecision('yes');
       } else if (result.decision === 'no') {
-        handleNothingInPhase();
+        if (awaitingFoodDetailsDecision) handleFoodDetailsDecision('no');
+        else handleIntakeDecision('no');
       } else {
         setError('Je n’ai pas compris. Réponds oui ou non, ou touche un bouton.');
         setConversationState('listening');
@@ -1205,14 +1334,9 @@ const VoiceSurveyPage: React.FC<VoiceSurveyPageProps> = ({ authToken, selectedMa
 
   const handleNoMoreIntakes = () => settleIntake(currentIntake, 'endOfDay');
 
-  // The occasion is kept as it is and a new one starts in the same part of the day.
-  const handleAddIntake = () => {
-    if (pendingField(currentIntake) || !intakeHasContent(currentIntake)) return;
-    settleIntake(currentIntake, 'complete');
-  };
-
   // Nothing eaten or drunk in this part of the day: go on with the next one, or end the recall after the evening.
   const handleNothingInPhase = () => {
+    setSelectedIntakeIndex(null);
     const next = daySegmentOrder[daySegmentOrder.indexOf(intakeSegment) + 1];
     if (!next) {
       handleNoMoreIntakes();
@@ -1223,21 +1347,30 @@ const VoiceSurveyPage: React.FC<VoiceSurveyPageProps> = ({ authToken, selectedMa
     clearCurrentAnswer();
     setIntakeHeard('');
     setCurrentIntake(emptyIntake());
-    setAwaitingAnotherIntake(false);
+    setAwaitingIntakeDecision(true);
     setDayPhase(next);
   };
 
-  const finishFormIntakes = () => {
-    pushHistory();
-    const finished = intakeHasContent(currentIntake) ? [...intakes, currentIntake] : intakes;
-    saveInBackground({ yesterdayIntakes: finished.map((item, index) => serializeIntake(item, index, aiEnabled)), currentIntake: null });
-    finishIntakes(finished);
+  const handleIntakeDecision = (answer: IntakeDecisionRecord['answer']) => {
+    const question = recordedInPhase === 0
+      ? intakePhaseGateQuestion[intakeSegment]
+      : intakePhaseFollowUpQuestion[intakeSegment];
+    const decisions = [...intakeDecisions, { phase: intakeSegment, question, answer }];
+    setIntakeDecisions(decisions);
+    saveInBackground({ intakeDecisions: decisions });
+    if (answer === 'yes') startAnotherIntake();
+    else handleNothingInPhase();
   };
 
-  const handleFormNext = () => {
-    if (!intakeHasContent(currentIntake)) return;
+  const recordFoodDetailsDecision = (answer: IntakeDecisionRecord['answer']) => {
+    const decisions = [...intakeDecisions, { phase: intakeSegment, question: intakeFoodDetailsQuestion, answer }];
+    setIntakeDecisions(decisions);
+    saveInBackground({ intakeDecisions: decisions });
+  };
+
+  const finishFormIntake = (entry: IntakeEntry) => {
     pushHistory();
-    const finished = [...intakes, currentIntake];
+    const finished = [...intakes, { ...entry, phase: intakeSegment }];
     saveInBackground({ yesterdayIntakes: finished.map((item, index) => serializeIntake(item, index, aiEnabled)), currentIntake: null });
     if (finished.length >= INTAKE_MAX) {
       finishIntakes(finished);
@@ -1246,6 +1379,99 @@ const VoiceSurveyPage: React.FC<VoiceSurveyPageProps> = ({ authToken, selectedMa
     clearCurrentAnswer();
     setIntakes(finished);
     setCurrentIntake(emptyIntake());
+    setFoodDetailDrafts({});
+    setDayPhase(intakeSegment);
+    setAwaitingIntakeDecision(true);
+  };
+
+  const handleFoodDetailsDecision = (answer: IntakeDecisionRecord['answer']) => {
+    if (!aiEnabled) {
+      if (answer === 'no') {
+        recordFoodDetailsDecision(answer);
+        finishFormIntake({ ...currentIntake, foodDetailsDecision: answer });
+        return;
+      }
+      pushHistory();
+      recordFoodDetailsDecision(answer);
+      setFoodDetailDrafts({});
+      const entry = { ...currentIntake, foodDetailsDecision: answer };
+      setCurrentIntake(entry);
+      saveInBackground({ currentIntake: serializeIntake(entry, intakes.length, aiEnabled) });
+      return;
+    }
+
+    pushHistory();
+    recordFoodDetailsDecision(answer);
+    interruptNarration();
+    clearCurrentAnswer();
+    setIntakeHeard('');
+    setConversationState('listening');
+    if (answer === 'no') {
+      const entry = { ...currentIntake, foodDetailsDecision: answer };
+      if (!pendingField(entry)) {
+        recordCompletedIntake(entry, aiEnabled);
+        return;
+      }
+      setCurrentIntake(entry);
+      saveInBackground({ currentIntake: serializeIntake(entry, intakes.length, aiEnabled) });
+      return;
+    }
+
+    const fieldsToAsk = foodFieldsForDetails(currentIntake);
+    const entry: IntakeEntry = {
+      ...currentIntake,
+      foodDetailsDecision: answer,
+      settled: currentIntake.settled.filter(id => !isFoodField(id) || !fieldsToAsk.includes(id)),
+      details: {
+        ...currentIntake.details,
+        ...Object.fromEntries(fieldsToAsk.map(id => [id, intakeFoodDetailsFollowUp[id]])),
+      },
+    };
+    setCurrentIntake(entry);
+    saveInBackground({ currentIntake: serializeIntake(entry, intakes.length, aiEnabled) });
+  };
+
+  const handleFormNext = () => {
+    if (isWaterOnlyIntake(currentIntake)) {
+      handleNothingInPhase();
+      return;
+    }
+    if (!intakeHasContent(currentIntake)) return;
+    if (currentIntake.foodDetailsDecision === 'yes') {
+      const fields = { ...currentIntake.fields };
+      for (const id of foodFieldsForDetails(currentIntake)) {
+        const addition = (foodDetailDrafts[id] ?? '').trim();
+        if (!addition) continue;
+        const existing = fields[id];
+        const original = Array.isArray(existing) ? existing.join(', ') : existing?.trim() ?? '';
+        fields[id] = original && original.toLowerCase() !== 'rien' ? `${original}; ${addition}` : addition;
+      }
+      finishFormIntake({ ...currentIntake, fields });
+      return;
+    }
+
+    const resolved = new Set(currentIntake.settled);
+    const skipped = new Set(currentIntake.skipped);
+    for (const id of ['solids', 'drinks'] as const) {
+      const value = currentIntake.fields[id];
+      if (Array.isArray(value) ? value.length > 0 : Boolean(value?.trim())) {
+        resolved.add(id);
+        skipped.delete(id);
+      } else {
+        skipped.add(id);
+        resolved.delete(id);
+      }
+    }
+    const entry = { ...currentIntake, settled: [...resolved], skipped: [...skipped] };
+    if (needsFoodDetailsDecision(entry)) {
+      pushHistory();
+      const pending = { ...entry, foodDetailsDecision: 'pending' as const };
+      setCurrentIntake(pending);
+      setFoodDetailDrafts({});
+      saveInBackground({ currentIntake: serializeIntake(pending, intakes.length, aiEnabled) });
+      return;
+    }
+    finishFormIntake(entry);
   };
 
   const stopLevelMeter = () => {
@@ -1331,7 +1557,7 @@ const VoiceSurveyPage: React.FC<VoiceSurveyPageProps> = ({ authToken, selectedMa
         mediaStreamRef.current = null;
         const recorded = new Blob(audioChunksRef.current, { type: recorder.mimeType || 'audio/webm' });
         const request = phase === 'intake'
-          ? awaitingAnotherIntake ? sendAnotherIntakeDecision(recorded) : sendIntake(recorded, '')
+          ? awaitingYesNoDecision ? sendIntakeDecision(recorded) : sendIntake(recorded, '')
           : transcribeAnswer(recorded, previous);
         void request.finally(() => setIsSendingVoice(false));
       };
@@ -1352,6 +1578,7 @@ const VoiceSurveyPage: React.FC<VoiceSurveyPageProps> = ({ authToken, selectedMa
       questions: surveySteps.map((surveyStep, index) => serializeStep(surveyStep, stepAnswers[index] || blankAnswer())),
       yesterdayIntakes: intakeAnswers.map((entry, index) => serializeIntake(entry, index, aiEnabled)),
       currentIntake: null,
+      intakeDecisions,
       complete: true,
     });
     setOfflineNotice(!(await flushSurveys()));
@@ -1371,11 +1598,13 @@ const VoiceSurveyPage: React.FC<VoiceSurveyPageProps> = ({ authToken, selectedMa
     setPairRows(entry.pairRows);
     setTypedAnswer(entry.typedAnswer);
     setIntakeDrafts({});
+    setFoodDetailDrafts(entry.foodDetailDrafts);
     setTranscript(entry.transcript);
     setIntakes(entry.intakes);
     setCurrentIntake(entry.currentIntake);
+    setIntakeDecisions(entry.intakeDecisions);
     setDayPhase(entry.dayPhase);
-    setAwaitingAnotherIntake(entry.awaitingAnotherIntake);
+    setAwaitingIntakeDecision(entry.awaitingIntakeDecision);
     setIntakeHeard('');
     setRequiresRepeat(false);
     setFollowUpsDone(0);
@@ -1399,8 +1628,10 @@ const VoiceSurveyPage: React.FC<VoiceSurveyPageProps> = ({ authToken, selectedMa
       setIntakeHeard('');
       setIntakes([]);
       setCurrentIntake(emptyIntake());
+      setFoodDetailDrafts({});
+      setIntakeDecisions([]);
       setDayPhase('early');
-      setAwaitingAnotherIntake(false);
+      setAwaitingIntakeDecision(true);
       setPhase('intake');
       return;
     }
@@ -1452,12 +1683,14 @@ const VoiceSurveyPage: React.FC<VoiceSurveyPageProps> = ({ authToken, selectedMa
       advanceWithAnswer(aiTurns.length > 0 ? { ...blankAnswer(), aiReply: aiTurns.at(-1)?.reply ?? '', aiTurns } : blankAnswer());
       return;
     }
-    if (!aiEnabled) {
-      finishFormIntakes();
-    } else if (awaitingAnotherIntake) {
+    if (awaitingFoodDetailsDecision) {
+      handleFoodDetailsDecision('no');
+    } else if (awaitingIntakeDecision) {
+      handleIntakeDecision('no');
+    } else if (!aiEnabled && currentIntake.foodDetailsDecision === 'yes') {
+      handleFormNext();
+    } else if (!aiEnabled || intakeStage.kind === 'opening') {
       handleNothingInPhase();
-    } else if (intakeStage.kind === 'opening') {
-      handleNoMoreIntakes();
     } else {
       advanceIntake(skipPending(currentIntake));
     }
@@ -1476,15 +1709,15 @@ const VoiceSurveyPage: React.FC<VoiceSurveyPageProps> = ({ authToken, selectedMa
     setConversationState('speaking');
     setIsLoadingNarration(true);
     try {
-      const audio = await loadNarration(currentQuestion, 'fr', voiceMascot, authToken, controller.signal);
+      const audio = await loadNarration(questionAudioText, 'fr', voiceMascot, authToken, controller.signal);
       if (controller.signal.aborted) return;
       setIsLoadingNarration(false);
       const afterQuestion = () => {
-        if (optionsToRead.length === 0) {
+        if (optionGroupsToRead.length === 0) {
           setConversationState('listening');
           return;
         }
-        void readOptionsAloud(optionsToRead, controller.signal).then(finished => {
+        void readOptionGroupsAloud(optionGroupsToRead, controller.signal, repeatFailure).then(finished => {
           if (finished) setConversationState('listening');
         });
       };
@@ -1506,7 +1739,9 @@ const VoiceSurveyPage: React.FC<VoiceSurveyPageProps> = ({ authToken, selectedMa
     questionLabel = `Question ${shownNumber(step.number)} sur ${displayTotal}`;
     kicker = `Question ${shownLabel(step.label)}`;
   } else if (phase === 'intake') {
-    questionLabel = `Question ${shownNumber(INTAKE_QUESTION_NUMBER)} sur ${displayTotal} · ${awaitingAnotherIntake ? `après la prise ${intakes.length}` : `prise ${intakes.length + 1}`}`;
+    questionLabel = `Question ${shownNumber(INTAKE_QUESTION_NUMBER)} sur ${displayTotal} · ${awaitingYesNoDecision
+      ? recordedInPhase > 0 ? `après la prise ${intakes.length}` : `prise ${intakes.length + 1}`
+      : `prise ${intakes.length + 1}`}`;
     kicker = `Question ${shownNumber(INTAKE_QUESTION_NUMBER)} · Rappel de la journée d’hier`;
   } else if (phase === 'saving') {
     questionLabel = 'Enregistrement du questionnaire…';
@@ -1531,7 +1766,7 @@ const VoiceSurveyPage: React.FC<VoiceSurveyPageProps> = ({ authToken, selectedMa
   const nextDisabled = !hasCurrentAnswer || missingRequired || requiresRepeat || !['speaking', 'ready', 'listening'].includes(conversationState);
 
   // Before the child clicks on the first moment of the day, there is nothing to answer yet.
-  const showVoiceControls = aiEnabled && !prepActive && !pendingActivityAcknowledgment;
+  const showVoiceControls = aiEnabled && !prepActive && !pendingIntakeAcknowledgment;
 
   let intros: string[] = [];
   if (phase === 'questions') intros = step.intro ? [step.intro] : [];
@@ -1543,11 +1778,11 @@ const VoiceSurveyPage: React.FC<VoiceSurveyPageProps> = ({ authToken, selectedMa
         <QuestionCard
           kicker={kicker}
           intros={intros}
-          question={phase === 'questions' ? step.text : (prepActive ? (prepInvited ? recallInviteSpeech : '') : pendingActivityAcknowledgment?.question ?? (awaitingAnotherIntake ? 'Est-ce que tu as mangé ou bu autre chose ?' : stageQuestion(currentIntake, recordedInPhase === 0, intakeSegment)))}
+          question={phase === 'questions' ? step.text : (prepActive ? (prepInvited ? recallInviteSpeech : '') : currentQuestion)}
           image={phase === 'questions' ? step.image : undefined}
           repeatLabel={isLoadingNarration ? 'Préparation de la lecture…' : '🔊 Réécouter la question'}
-          repeatDisabled={isLoadingNarration || Boolean(pendingActivityAcknowledgment)}
-          onRepeat={aiEnabled && !prepActive && !pendingActivityAcknowledgment ? () => void handleRepeatQuestion() : undefined}
+          repeatDisabled={isLoadingNarration || Boolean(pendingIntakeAcknowledgment)}
+          onRepeat={aiEnabled && !prepActive && !pendingIntakeAcknowledgment ? () => void handleRepeatQuestion() : undefined}
         />
         <div onChangeCapture={interruptNarration}>
           {presetAnswers}
@@ -1576,11 +1811,11 @@ const VoiceSurveyPage: React.FC<VoiceSurveyPageProps> = ({ authToken, selectedMa
             <FaCircleArrowLeft size={ICON_SIZE} aria-hidden="true" style={styles.buttonIcon} />
             Précédent
           </button>
-                    {!awaitingAnotherIntake && <button type="button" onClick={handleSkip} disabled={busy} style={styles.skipButton}>
-                      {phase === 'intake' && !aiEnabled ? 'Aucune autre prise' : 'Passer cette question'}
+                    {!awaitingYesNoDecision && <button type="button" onClick={handleSkip} disabled={busy} style={styles.skipButton}>
+                      Passer cette question
                       <FaForwardStep size={ICON_SIZE} aria-hidden="true" style={styles.buttonIcon} />
                     </button>}
-                    <NextButton label={nextLabel} disabled={nextDisabled} onClick={handleNext} />
+                    {!awaitingYesNoDecision && <NextButton label={nextLabel} disabled={nextDisabled} onClick={handleNext} />}
         </div>
     </SurveyPageLayout>
   );
@@ -1590,6 +1825,7 @@ const styles: Record<string, React.CSSProperties> = {
   ...surveyStyles,
   parentOccupation: { display: 'grid', gridTemplateColumns: 'minmax(115px, 0.6fr) minmax(130px, 1fr)', alignItems: 'center', gap: '0.5rem' },
   pairRow: { display: 'grid', gridTemplateColumns: '1fr 1fr', alignItems: 'center', gap: '0.5rem', marginTop: '0.4rem', fontSize: '0.85rem', color: '#765800' },
+  intakeAcknowledgment: { margin: '0.55rem 0 0', padding: '0.55rem 0.75rem', borderRadius: 8, background: '#eaf7ed', color: '#245b32', fontSize: '0.9rem', fontWeight: 700 },
   addRowButton: { alignSelf: 'flex-start', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: '0.5rem', marginTop: '0.6rem', minHeight: 44, padding: '0 0.9rem', border: '1px solid #8b6e15', borderRadius: 8, background: '#fff4cc', color: '#332d1c', font: 'inherit', fontWeight: 800, cursor: 'pointer' },
   addRowIcon: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: 24, height: 24, fontSize: '1.4rem', lineHeight: 1 },
   fieldLabel: { display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.9rem', fontWeight: 700 },

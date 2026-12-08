@@ -1,7 +1,14 @@
 import { api } from './api';
+import type { DaySegmentKey } from './daySegment';
 
 type Mascot = 'boy' | 'girl' | 'none';
 type Row = Record<string, unknown>;
+
+export interface IntakeDecisionRecord {
+  phase: DaySegmentKey;
+  question: string;
+  answer: 'yes' | 'no';
+}
 
 interface PendingSurvey {
   clientId: string;
@@ -12,7 +19,9 @@ interface PendingSurvey {
   dirtyQuestions: Record<string, number>;
   yesterdayIntakes?: Row[];
   currentIntake?: Row | null;
+  intakeDecisions?: IntakeDecisionRecord[];
   intakesRev: number;
+  intakeDecisionsRev: number;
   complete: boolean;
   completeRev: number;
   completeSent: boolean;
@@ -22,6 +31,7 @@ export interface SurveyPatch {
   questions?: Row[];
   yesterdayIntakes?: Row[];
   currentIntake?: Row | null;
+  intakeDecisions?: IntakeDecisionRecord[];
   complete?: boolean;
 }
 
@@ -52,7 +62,7 @@ const readQueue = (): PendingSurvey[] => {
 
 const writeQueue = (queue: PendingSurvey[]) => localStorage.setItem(STORAGE_KEY, JSON.stringify(queue));
 
-const isClean = (survey: PendingSurvey) => Object.keys(survey.dirtyQuestions).length === 0 && !survey.intakesRev && (!survey.complete || survey.completeSent);
+const isClean = (survey: PendingSurvey) => Object.keys(survey.dirtyQuestions).length === 0 && !survey.intakesRev && !survey.intakeDecisionsRev && (!survey.complete || survey.completeSent);
 
 const notify = () => {
   const status = { pending: readQueue().some(survey => !isClean(survey)), failed };
@@ -96,10 +106,12 @@ const runFlush = async (): Promise<boolean> => {
       const sentQuestions = { ...survey.dirtyQuestions };
       const payload: Row = { questions: Object.keys(sentQuestions).map(id => survey.questions[id]) };
       const sentIntakesRev = survey.intakesRev;
+      const sentIntakeDecisionsRev = survey.intakeDecisionsRev;
       if (sentIntakesRev) {
         if (survey.yesterdayIntakes) payload.yesterdayIntakes = survey.yesterdayIntakes;
         if (survey.currentIntake !== undefined) payload.currentIntake = survey.currentIntake;
       }
+      if (sentIntakeDecisionsRev) payload.intakeDecisions = survey.intakeDecisions ?? [];
       const sentCompleteRev = survey.complete && !survey.completeSent ? survey.completeRev : 0;
       if (sentCompleteRev) payload.complete = true;
       if ((payload.questions as Row[]).length === 0) delete payload.questions;
@@ -111,6 +123,7 @@ const runFlush = async (): Promise<boolean> => {
       if (stored) {
         for (const [id, rev] of Object.entries(sentQuestions)) if (stored.dirtyQuestions[id] === rev) delete stored.dirtyQuestions[id];
         if (sentIntakesRev && stored.intakesRev === sentIntakesRev) stored.intakesRev = 0;
+        if (sentIntakeDecisionsRev && stored.intakeDecisionsRev === sentIntakeDecisionsRev) stored.intakeDecisionsRev = 0;
         if (sentCompleteRev && stored.completeRev === sentCompleteRev) stored.completeSent = true;
       }
       writeQueue(queue.filter(item => !(isClean(item) && (item.completeSent || item.clientId !== activeClientId))));
@@ -142,7 +155,7 @@ export const initSurveySync = () => {
 export const beginSurvey = (selectedMascot: Mascot) => {
   const queue = readQueue();
   const survey: PendingSurvey = {
-    clientId: newId(), selectedMascot, rev: 0, questions: {}, dirtyQuestions: {}, intakesRev: 0, complete: false, completeRev: 0, completeSent: false,
+    clientId: newId(), selectedMascot, rev: 0, questions: {}, dirtyQuestions: {}, intakesRev: 0, intakeDecisionsRev: 0, complete: false, completeRev: 0, completeSent: false,
   };
   queue.push(survey);
   writeQueue(queue);
@@ -161,6 +174,10 @@ export const recordSurvey = (patch: SurveyPatch) => {
   }
   if (patch.yesterdayIntakes) survey.yesterdayIntakes = patch.yesterdayIntakes;
   if (patch.currentIntake !== undefined) survey.currentIntake = patch.currentIntake;
+  if (patch.intakeDecisions) {
+    survey.intakeDecisions = patch.intakeDecisions;
+    survey.intakeDecisionsRev = survey.rev;
+  }
   if (patch.yesterdayIntakes || patch.currentIntake !== undefined) survey.intakesRev = survey.rev;
   if (patch.complete) {
     survey.complete = true;

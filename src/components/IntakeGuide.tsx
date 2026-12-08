@@ -2,9 +2,9 @@ import React from 'react';
 import { FaCheck, FaForwardStep } from 'react-icons/fa6';
 import type { IntakeFieldId, IntakeRecord } from '../surveyConfig';
 import { activityNone, activityOptions, companionOptions, otherOption, placeOptions } from '../surveyConfig';
-import { clockValueFromSpeech } from '../daySegment';
+import { clockValueFromSpeech, daySegmentFor } from '../daySegment';
 import type { DaySegmentKey } from '../daySegment';
-import type { FoodDetails } from '../intakeFlow';
+import type { FoodDetails, IntakeEntry } from '../intakeFlow';
 
 const segments: { key: DaySegmentKey; label: string; sky: [string, string]; sunY: number; sleepy: boolean; hill: boolean; sun: string }[] = [
   { key: 'early', label: 'Tout-petit matin', sky: ['#bfe4e0', '#fbeec3'], sunY: 64, sleepy: false, hill: true, sun: '#ffd23f' },
@@ -42,19 +42,22 @@ interface DayTimelineProps {
   // A segment the child can click (for example the rising sun), and a segment that blinks to attract attention.
   selectable?: DaySegmentKey;
   blinking?: DaySegmentKey;
+  intakes: IntakeEntry[];
+  selectedIntakeIndex?: number;
   onSelect?: (key: DaySegmentKey) => void;
+  onSelectDaypart: (key: DaySegmentKey, intakeIndex: number) => void;
+  onSelectIntake: (intakeIndex: number) => void;
 }
 
 const blinkKeyframes = '@keyframes daySegmentBlink { 0%, 100% { box-shadow: inset 0 0 0 0 rgba(224,49,49,0); filter: none; } 50% { box-shadow: inset 0 0 0 5px #e03131; filter: brightness(1.12); } }';
 
-export const DayTimeline: React.FC<DayTimelineProps> = ({ active, selectable, blinking, onSelect }) => {
+export const DayTimeline: React.FC<DayTimelineProps> = ({ active, selectable, blinking, intakes, selectedIntakeIndex, onSelect, onSelectDaypart, onSelectIntake }) => {
   // The phases before the one we are in are finished.
   const activeIndex = segments.findIndex(segment => segment.key === active);
   return (
   <figure style={styles.timeline} aria-label="Ta journée d’hier, du tout-petit matin au soir">
     <style>{blinkKeyframes}</style>
     {segments.map((segment, index) => {
-      const clickable = Boolean(onSelect) && segment.key === selectable;
       const completed = index < activeIndex;
       const content = (
         <>
@@ -78,13 +81,42 @@ export const DayTimeline: React.FC<DayTimelineProps> = ({ active, selectable, bl
         ...(segment.key === active ? styles.segmentActive : {}),
         ...(segment.key === blinking ? styles.segmentBlinking : {}),
       };
-      return clickable ? (
-        <button key={segment.key} type="button" onClick={() => onSelect?.(segment.key)} style={{ ...segmentStyle, ...styles.segmentButton }} aria-label={`${segment.label} : commencer`}>
-          {content}
-        </button>
-      ) : (
+      const segmentIntakes = intakes.map((intake, intakeIndex) => ({ intake, intakeIndex })).filter(({ intake }) => {
+        const time = Array.isArray(intake.fields.time) ? intake.fields.time.join(' ') : intake.fields.time;
+        return (intake.phase ?? daySegmentFor(time) ?? 'early') === segment.key;
+      });
+      const startSelectable = Boolean(onSelect) && segment.key === selectable;
+      const clickable = startSelectable || segmentIntakes.length > 0;
+      const latestIntake = segmentIntakes[segmentIntakes.length - 1];
+      const selectSegment = () => {
+        if (startSelectable) onSelect?.(segment.key);
+        if (latestIntake) onSelectDaypart(segment.key, latestIntake.intakeIndex);
+      };
+      return (
         <div key={segment.key} style={segmentStyle} aria-current={segment.key === active ? 'true' : undefined}>
-          {content}
+          {clickable
+            ? <button type="button" onClick={selectSegment} style={styles.segmentButton} aria-label={latestIntake ? `${segment.label} : afficher la dernière prise enregistrée` : `${segment.label} : commencer`} aria-pressed={segmentIntakes.some(intake => intake.intakeIndex === selectedIntakeIndex)}>{content}</button>
+            : <div>{content}</div>}
+          <div style={styles.segmentDots} role="group" aria-label={`${segment.label} : prises enregistrées`}>
+            {segmentIntakes.map(({ intake, intakeIndex }, phaseIndex) => {
+              const time = Array.isArray(intake.fields.time) ? intake.fields.time.join(' ') : intake.fields.time ?? '';
+              const clock = clockValueFromSpeech(time);
+              const timeLabel = clock ? `, vers ${clock.replace(':', ' h ')}` : '';
+              return (
+                <button
+                  key={`${segment.key}-${intakeIndex}`}
+                  type="button"
+                  style={{ ...styles.intakeDotButton, ...(selectedIntakeIndex === intakeIndex ? styles.intakeDotButtonSelected : {}) }}
+                  aria-label={`Afficher la prise ${phaseIndex + 1} enregistrée pour ${segment.label}${timeLabel}`}
+                  aria-pressed={selectedIntakeIndex === intakeIndex}
+                  title={`${segment.label}${timeLabel}`}
+                  onClick={() => onSelectIntake(intakeIndex)}
+                >
+                  <span style={styles.intakeDot} aria-hidden="true" />
+                </button>
+              );
+            })}
+          </div>
         </div>
       );
     })}
@@ -93,6 +125,17 @@ export const DayTimeline: React.FC<DayTimelineProps> = ({ active, selectable, bl
 };
 
 const phaseLabels = Object.fromEntries(segments.map(segment => [segment.key, segment.label])) as Record<DaySegmentKey, string>;
+
+export const IntakeDaypartSummary: React.FC<{ phase: DaySegmentKey; summary: string }> = ({ phase, summary }) => (
+  <section style={styles.block} aria-label={`Prises enregistrées – ${phaseLabels[phase]}`}>
+    <header style={styles.blockHeader}>
+      <strong style={styles.blockTitle}>{phaseLabels[phase]} – déjà enregistr{phase === 'morning' ? 'ée' : 'é'}</strong>
+    </header>
+    <div style={styles.daypartSavedContent}>
+      <p>{summary || '—'}</p>
+    </div>
+  </section>
+);
 
 interface ChoiceTile { value: string; icon: string; label: string }
 
@@ -120,15 +163,6 @@ const activityIcons: Record<string, string> = {
 };
 const activityTiles: ChoiceTile[] = activityOptions.map(option => ({ value: option, icon: activityIcons[option] ?? '•', label: option }));
 
-// The part of the day as it is said in « dans … ».
-const phaseIn: Record<DaySegmentKey, string> = {
-  early: 'dans le tout-petit matin',
-  morning: 'dans la matinée',
-  noon: 'à midi',
-  afternoon: 'dans l’après-midi',
-  evening: 'dans la soirée',
-};
-
 const isOther = (value: string) => value === otherOption || value.startsWith(`${otherOption} : `);
 const otherText = (value: string) => value.slice(`${otherOption} : `.length);
 
@@ -137,7 +171,9 @@ interface IntakeBlockProps {
   // Occasions already recorded in this phase.
   recorded: number;
   recordedSummaries: string[];
-  awaitingAnotherIntake: boolean;
+  awaitingDecision: boolean;
+  decisionTitle?: string;
+  decisionQuestion?: string;
   fields: IntakeRecord;
   // Corrects a field by hand; the fields shown so far and the ones that can be answered now.
   onChange: (id: IntakeFieldId, value: string | string[]) => void;
@@ -154,15 +190,53 @@ interface IntakeBlockProps {
   busy: boolean;
   onAdd: () => void;
   onNothing: () => void;
-  addDisabled: boolean;
-  nothingDisabled: boolean;
 }
 
+interface IntakeDecisionProps {
+  phase: DaySegmentKey;
+  recorded: number;
+  recordedSummaries: string[];
+  title?: string;
+  question?: string;
+  busy: boolean;
+  onYes: () => void;
+  onNo: () => void;
+}
+
+export const IntakeDecision: React.FC<IntakeDecisionProps> = ({ phase, recorded, recordedSummaries, title, question, busy, onYes, onNo }) => {
+  return (
+    <section style={styles.block} aria-label={title ?? `Réponse pour ${phaseLabels[phase]}`}>
+      <header style={styles.blockHeader}>
+        <span style={styles.blockNumber}>{recorded > 0 ? recorded : 1}</span>
+        <strong style={styles.blockTitle}>{title ?? (recorded > 0
+          ? `${recorded > 1 ? 'Prises enregistrées' : 'Prise enregistrée'} – ${phaseLabels[phase]}`
+          : `Prise 1 – ${phaseLabels[phase]}`)}</strong>
+      </header>
+      {recorded > 0 && (
+        <p style={styles.recordedSummary} aria-live="polite">
+          <strong>{recorded} {recorded > 1 ? 'prises enregistrées' : 'prise enregistrée'}</strong>
+          {recordedSummaries.length > 0 && <> : {recordedSummaries.join(' ; ')}</>}
+        </p>
+      )}
+      {question && <p style={styles.decisionQuestion}>{question}</p>}
+      <div style={styles.blockActions}>
+        <button type="button" onClick={onYes} disabled={busy} style={{ ...styles.addButton, ...(busy ? styles.buttonDisabled : {}) }}>
+          <span style={styles.actionIcon} aria-hidden="true"><FaCheck /></span>
+          {recorded > 0 ? 'Oui, ajouter une autre prise' : 'Oui'}
+        </button>
+        <button type="button" onClick={onNo} disabled={busy} style={{ ...styles.nothingButton, ...(busy ? styles.buttonDisabled : {}) }}>
+          <span style={styles.actionIcon} aria-hidden="true"><FaForwardStep /></span>
+          Non
+        </button>
+      </div>
+    </section>
+  );
+};
+
 // What the child is asked for each occasion, laid out like a form card, one question after the other; the voice assistant fills it in and every field can be corrected by hand.
-export const IntakeBlock: React.FC<IntakeBlockProps> = ({ phase, recorded, recordedSummaries, awaitingAnotherIntake, fields, onChange, visible, active, details, drafts, onDraftChange, onSubmitDraft, onSkip, onConfirm, busy, onAdd, onNothing, addDisabled, nothingDisabled }) => {
+export const IntakeBlock: React.FC<IntakeBlockProps> = ({ phase, recorded, recordedSummaries, awaitingDecision, decisionTitle, decisionQuestion, fields, onChange, visible, active, details, drafts, onDraftChange, onSubmitDraft, onSkip, onConfirm, busy, onAdd, onNothing }) => {
   const shows = (id: IntakeFieldId) => visible.includes(id);
   const text = (id: IntakeFieldId) => (typeof fields[id] === 'string' ? fields[id] as string : '');
-  const nextPhase = segments[segments.findIndex(segment => segment.key === phase) + 1];
   const timeValue = typeof fields.time === 'string' ? fields.time : '';
   const [timeDraft, setTimeDraft] = React.useState(() => clockValueFromSpeech(timeValue));
   React.useEffect(() => {
@@ -176,7 +250,7 @@ export const IntakeBlock: React.FC<IntakeBlockProps> = ({ phase, recorded, recor
     if (id === 'time') setTimeDraft('');
     onSkip(id);
   };
-  const draftInput = (id: IntakeFieldId, label: string, placeholder: string) => {
+  const draftInput = (id: IntakeFieldId, label: string) => {
     const draft = drafts[id] ?? '';
     const canSubmit = !busy && draft.trim().length > 0;
     const submit = () => {
@@ -188,7 +262,6 @@ export const IntakeBlock: React.FC<IntakeBlockProps> = ({ phase, recorded, recor
           style={{ ...styles.blockInput, flex: '1 1 auto', width: 'auto' }}
           aria-label={label}
           value={draft}
-          placeholder={placeholder}
           onChange={event => onDraftChange(id, event.target.value)}
           onKeyDown={event => {
             if (event.key !== 'Enter') return;
@@ -210,7 +283,7 @@ export const IntakeBlock: React.FC<IntakeBlockProps> = ({ phase, recorded, recor
     );
   };
   // A question still to be answered takes a draft that is checked when it is validated; the finished ones are corrected directly.
-  const textRow = (id: IntakeFieldId, icon: string, title: string, hint: string | undefined, placeholder: string) => {
+  const textRow = (id: IntakeFieldId, icon: string, title: string, hint: string | undefined) => {
     const asking = active.includes(id);
     const detail = id === 'solids' || id === 'drinks' ? details[id] : undefined;
     return (
@@ -219,12 +292,12 @@ export const IntakeBlock: React.FC<IntakeBlockProps> = ({ phase, recorded, recor
         <div style={styles.blockQuestion}>
           <span><strong>{title}</strong>{hint && <small style={styles.blockHint}> {hint}</small>}</span>
           {asking && !detail
-            ? draftInput(id, title, placeholder)
-            : <input style={styles.blockInput} aria-label={title} value={text(id)} placeholder={placeholder} onChange={event => onChange(id, event.target.value)} />}
+            ? draftInput(id, title)
+            : <input style={styles.blockInput} aria-label={title} value={text(id)} onChange={event => onChange(id, event.target.value)} />}
           {asking && detail && (
             <div style={styles.detailBox}>
               <span style={styles.detailQuestion}>{detail}</span>
-              {draftInput(id, `Ta précision : ${title}`, 'Ta précision…')}
+              {draftInput(id, `Ta précision : ${title}`)}
             </div>
           )}
         </div>
@@ -300,7 +373,6 @@ export const IntakeBlock: React.FC<IntakeBlockProps> = ({ phase, recorded, recor
           <input
             style={styles.blockInput}
             aria-label="Précise"
-            placeholder="Précise…"
             value={otherText(other)}
             onChange={event => onChange(id, chosen.map(item => (isOther(item) ? (event.target.value.trim() ? `${otherOption} : ${event.target.value}` : otherOption) : item)))}
           />
@@ -310,13 +382,60 @@ export const IntakeBlock: React.FC<IntakeBlockProps> = ({ phase, recorded, recor
   };
   const companionIcons: Record<string, string> = { 'Parents': '👪', 'Copains, copines': '🧑‍🤝‍🧑', 'Frères et sœurs': '👫', 'Adultes du collège': '🧑‍🏫', 'Autre famille': '👵', [otherOption]: '⋯' };
   const companionTiles: ChoiceTile[] = companionOptions.map(option => ({ value: option, icon: companionIcons[option] ?? '•', label: option }));
+  if (awaitingDecision && decisionQuestion && decisionTitle) {
+    return (
+      <section style={styles.block} aria-label={`Prise ${recorded + 1} – ${phaseLabels[phase]}`}>
+        <header style={styles.blockHeader}>
+          <span style={styles.blockNumber}>{recorded + 1}</span>
+          <strong style={styles.blockTitle}>{`Prise ${recorded + 1} – ${phaseLabels[phase]}`}</strong>
+        </header>
+        {(['solids', 'drinks'] as const).map(id => (
+          <div key={id} style={styles.blockRow}>
+            <span style={styles.blockIcon} aria-hidden="true">{id === 'solids' ? '🍽️' : '🥤'}</span>
+            <div style={styles.blockQuestion}>
+              <strong>{id === 'solids' ? 'Qu’as-tu mangé ?' : 'Qu’as-tu bu ?'}</strong>
+              <span>{list(id).join(', ') || '—'}</span>
+            </div>
+          </div>
+        ))}
+        <div style={styles.blockRow}>
+          <span style={styles.blockIcon} aria-hidden="true">❔</span>
+          <div style={styles.blockQuestion}>
+            <strong>{decisionQuestion}</strong>
+            <div style={styles.inlineActions}>
+              <button type="button" onClick={onAdd} disabled={busy} style={{ ...styles.confirmButton, ...(busy ? styles.buttonDisabled : {}) }}>
+                <FaCheck aria-hidden="true" />
+                Oui
+              </button>
+              <button type="button" onClick={onNothing} disabled={busy} style={{ ...styles.skipFieldButton, ...(busy ? styles.buttonDisabled : {}) }}>
+                <FaForwardStep aria-hidden="true" />
+                Non
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+    );
+  }
+  if (awaitingDecision) {
+    return (
+      <IntakeDecision
+        phase={phase}
+        recorded={recorded}
+        recordedSummaries={recordedSummaries}
+        title={decisionTitle}
+        question={decisionQuestion}
+        busy={busy}
+        onYes={onAdd}
+        onNo={onNothing}
+      />
+    );
+  }
   return (
-    <section style={styles.block} aria-label={awaitingAnotherIntake ? 'Choix de la prochaine prise' : `Prise ${recorded + 1} – ${phaseLabels[phase]}`}>
+    <section style={styles.block} aria-label={`Prise ${recorded + 1} – ${phaseLabels[phase]}`}>
       <header style={styles.blockHeader}>
-        <span style={styles.blockNumber}>{awaitingAnotherIntake ? recorded : recorded + 1}</span>
-        <strong style={styles.blockTitle}>{awaitingAnotherIntake
-          ? `${recorded > 1 ? 'Prises enregistrées' : 'Prise enregistrée'} – ${phaseLabels[phase]}`
-          : `Prise ${recorded + 1} – ${phaseLabels[phase]}`}</strong>
+        <span style={styles.blockNumber}>{recorded + 1}</span>
+        <strong style={styles.blockTitle}>{`Prise ${recorded + 1} – ${phaseLabels[phase]}`}</strong>
       </header>
       {recorded > 0 && (
         <p style={styles.recordedSummary} aria-live="polite">
@@ -324,23 +443,11 @@ export const IntakeBlock: React.FC<IntakeBlockProps> = ({ phase, recorded, recor
           {recordedSummaries.length > 0 && <> : {recordedSummaries.join(' ; ')}</>}
         </p>
       )}
-      {awaitingAnotherIntake ? (
-        <div style={styles.blockActions}>
-          <button type="button" onClick={onAdd} disabled={busy || addDisabled} style={{ ...styles.addButton, ...(busy || addDisabled ? styles.buttonDisabled : {}) }}>
-            <span style={styles.actionIcon} aria-hidden="true">＋</span>
-            Oui, ajouter une autre prise
-          </button>
-          <button type="button" onClick={onNothing} disabled={busy || nothingDisabled} style={{ ...styles.nothingButton, ...(busy || nothingDisabled ? styles.buttonDisabled : {}) }}>
-            <span style={styles.actionIcon} aria-hidden="true">→</span>
-            {nextPhase ? `Non, passer à ${nextPhase.label.toLowerCase()}` : 'Non, terminer la journée'}
-          </button>
-        </div>
-      ) : (
-        <>
-          {shows('solids') && textRow('solids', '🍽️', 'Qu’as-tu mangé ?', '(aliments solides)', 'Ex. : un sandwich, des fruits, un gâteau…')}
-          {shows('drinks') && textRow('drinks', '🥤', 'Qu’as-tu bu ?', '(boissons)', 'Ex. : de l’eau, un jus, un soda…')}
+      <>
+          {shows('solids') && textRow('solids', '🍽️', 'Qu’as-tu mangé ?', '(aliments solides)')}
+          {shows('drinks') && textRow('drinks', '🥤', 'Qu’as-tu bu ?', '(boissons)')}
           {shows('time') && timeRow()}
-          {shows('name') && textRow('name', '🏷️', 'Comment appelles-tu ce moment ?', '(Petit-déjeuner, déjeuner, goûter, grignotage…)', 'Ex. : goûter, collation…')}
+          {shows('name') && textRow('name', '🏷️', 'Comment appelles-tu ce moment ?', '(Petit-déjeuner, déjeuner, goûter, grignotage…)')}
           {shows('place') && (
             <div style={styles.blockRow}>
               <span style={styles.blockIcon} aria-hidden="true">📍</span>
@@ -351,7 +458,6 @@ export const IntakeBlock: React.FC<IntakeBlockProps> = ({ phase, recorded, recor
                   <input
                     style={styles.blockInput}
                     aria-label="Précise le lieu"
-                    placeholder="Précise le lieu…"
                     value={otherText(text('place'))}
                     onChange={event => onChange('place', event.target.value.trim() ? `${otherOption} : ${event.target.value}` : otherOption)}
                   />
@@ -385,18 +491,7 @@ export const IntakeBlock: React.FC<IntakeBlockProps> = ({ phase, recorded, recor
               </div>
             </div>
           )}
-          <div style={styles.blockActions}>
-            <button type="button" onClick={onAdd} disabled={addDisabled} style={{ ...styles.addButton, ...(addDisabled ? styles.buttonDisabled : {}) }}>
-              <span style={styles.actionIcon} aria-hidden="true">＋</span>
-              Ajouter une autre prise {phaseIn[phase]}
-            </button>
-            <button type="button" onClick={onNothing} disabled={nothingDisabled} style={{ ...styles.nothingButton, ...(nothingDisabled ? styles.buttonDisabled : {}) }}>
-              <span style={styles.actionIcon} aria-hidden="true">🚫</span>
-              Je n’ai rien mangé ni bu {phaseIn[phase]}
-            </button>
-          </div>
-        </>
-      )}
+      </>
     </section>
   );
 };
@@ -407,7 +502,12 @@ const styles: Record<string, React.CSSProperties> = {
   segment: { position: 'relative', flex: '1 1 0', minWidth: 0, boxSizing: 'border-box', borderRight: '1px solid rgba(60,90,100,0.25)', display: 'flex', flexDirection: 'column' },
   segmentActive: { outline: '3px solid #e03131', outlineOffset: -3, zIndex: 1 },
   segmentBlinking: { animation: 'daySegmentBlink 0.9s ease-in-out infinite', zIndex: 2 },
-  segmentButton: { padding: 0, border: 'none', borderRight: '1px solid rgba(60,90,100,0.25)', background: 'transparent', font: 'inherit', cursor: 'pointer' },
+  segmentButton: { display: 'block', width: '100%', padding: 0, border: 'none', background: 'transparent', font: 'inherit', cursor: 'pointer' },
+  segmentDots: { display: 'flex', minHeight: 24, alignItems: 'center', justifyContent: 'center', flexWrap: 'wrap', gap: '0.05rem', padding: '0 0.1rem 0.2rem' },
+  intakeDotButton: { display: 'inline-flex', flex: '0 0 22px', alignItems: 'center', justifyContent: 'center', width: 22, height: 22, padding: 0, border: '2px solid transparent', borderRadius: '50%', background: 'transparent', cursor: 'pointer' },
+  intakeDotButtonSelected: { borderColor: '#332d1c', background: '#fff4cc' },
+  intakeDot: { display: 'block', width: 11, height: 11, borderRadius: '50%', background: '#e8590c', boxShadow: '0 1px 2px rgba(0,0,0,0.25)' },
+  daypartSavedContent: { padding: '0.55rem 0.7rem', color: '#5f4b10', fontSize: '0.9rem', lineHeight: 1.4 },
   sky: { display: 'block', width: '100%', height: 64 },
   segmentLabel: { padding: '0.3rem 0.15rem', background: '#e9efe6', color: '#23415a', fontSize: '0.62rem', fontWeight: 800, textTransform: 'uppercase', textAlign: 'center', lineHeight: 1.15 },
   block: { marginTop: '0.75rem', border: '1px solid #ead9a2', borderRadius: 10, background: '#fffdf6', overflow: 'hidden', color: '#332d1c' },
@@ -415,6 +515,7 @@ const styles: Record<string, React.CSSProperties> = {
   blockNumber: { flex: '0 0 auto', width: 26, height: 26, borderRadius: '50%', background: '#e8590c', color: '#fff', fontWeight: 800, textAlign: 'center', lineHeight: '26px' },
   blockTitle: { flex: '1 1 auto', fontSize: '1rem' },
   recordedSummary: { margin: 0, padding: '0.45rem 0.7rem', borderBottom: '1px solid #ead9a2', background: '#fff8e6', color: '#5f4b10', fontSize: '0.82rem', lineHeight: 1.4 },
+  decisionQuestion: { margin: 0, padding: '0.7rem 0.7rem 0', fontSize: '0.95rem', fontWeight: 800, lineHeight: 1.4 },
   blockRow: { display: 'flex', alignItems: 'flex-start', gap: '0.6rem', padding: '0.6rem 0.7rem', borderBottom: '1px solid #f1e6c3' },
   blockIcon: { flex: '0 0 auto', width: 32, textAlign: 'center', fontSize: '1.6rem', lineHeight: 1.2, fontFamily: '"Noto Color Emoji", "Apple Color Emoji", "Segoe UI Emoji", sans-serif' },
   blockQuestion: { flex: '1 1 auto', minWidth: 0, display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.9rem' },

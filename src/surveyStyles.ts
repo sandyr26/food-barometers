@@ -34,7 +34,7 @@ export const surveyStyles: Record<string, CSSProperties> = {
   scaleItemHighlighted: { borderColor: '#e8590c', background: '#ffe8cc', transform: 'scale(1.06)', boxShadow: '0 4px 14px rgba(232,89,12,0.35)' },
   scaleImage: { width: '100%', maxWidth: 72, height: 'auto' },
   scaleWide: { gridTemplateColumns: 'repeat(auto-fit, minmax(135px, 1fr))' },
-  scaleImageWide: { width: '100%', height: 'auto', borderRadius: 8 },
+  scaleImageWide: { width: '100%', height: 'auto', maxHeight: 75, objectFit: 'contain', borderRadius: 8 },
   scaleItemFull: { opacity: 0.45, cursor: 'not-allowed' },
   podium: { display: 'grid', gridTemplateColumns: '1fr 1.15fr 1fr', alignItems: 'end', gap: '0.5rem', margin: '0.2rem 0 0.4rem' },
   podiumSlot: { display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'flex-end', gap: '0.3rem', minWidth: 0 },

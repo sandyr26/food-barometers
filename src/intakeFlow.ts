@@ -33,6 +33,7 @@ export interface IntakeEntry {
   turns: IntakeTurn[];
   // Part of the day the occasion was recorded in.
   phase?: DaySegmentKey;
+  foodDetailsDecision?: 'pending' | 'yes' | 'no';
 }
 
 // 'opening' collects whatever the respondent says first; 'field' asks for one field; 'detail' asks for a precision about foods or drinks.
@@ -61,6 +62,48 @@ export const emptyIntake = (): IntakeEntry => ({ fields: {}, skipped: [], settle
 const hasValue = (value: string | string[] | undefined) => (Array.isArray(value) ? value.length > 0 : Boolean(value?.trim()));
 
 export const isFoodField = (id: IntakeFieldId): id is FoodFieldId => id === 'solids' || id === 'drinks';
+const waterDrinks = new Set([
+  'eau',
+  'l eau',
+  'de l eau',
+  'un verre d eau',
+  'un verre de l eau',
+  'verre d eau',
+  'une bouteille d eau',
+  'bouteille d eau',
+  'eau plate',
+  'eau gazeuse',
+  'eau petillante',
+  'eau minerale',
+  'eau du robinet',
+]);
+const plain = (value: string) => value.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+
+export const isWaterOnlyIntake = (entry: IntakeEntry) => {
+  const solids = (Array.isArray(entry.fields.solids) ? entry.fields.solids : [entry.fields.solids ?? ''])
+    .map(plain)
+    .filter(value => value && value !== 'rien');
+  const drinks = (Array.isArray(entry.fields.drinks) ? entry.fields.drinks : [entry.fields.drinks ?? ''])
+    .flatMap(value => value.split(/\s*(?:[,;|]|\bet\b)\s*/i))
+    .map(plain)
+    .filter(Boolean);
+  return solids.length === 0 && drinks.length > 0 && drinks.every(value => waterDrinks.has(value));
+};
+
+const hasFoodToDescribe = (value: string | string[] | undefined) => {
+  const text = Array.isArray(value) ? value.join(', ') : value ?? '';
+  return Boolean(text.trim()) && text.trim().toLowerCase() !== 'rien';
+};
+
+export const foodFieldsForDetails = (entry: IntakeEntry): FoodFieldId[] => (
+  (['solids', 'drinks'] as FoodFieldId[]).filter(id => hasFoodToDescribe(entry.fields[id]))
+);
+
+export const needsFoodDetailsDecision = (entry: IntakeEntry) => (
+  entry.foodDetailsDecision === undefined
+  && (['solids', 'drinks'] as FoodFieldId[]).every(id => isDone(entry, id))
+  && foodFieldsForDetails(entry).length > 0
+);
 
 // Only someone who was with other people has anybody to name.
 const isNeeded = (entry: IntakeEntry, id: IntakeFieldId) => id !== 'companions' || entry.fields.companionship === companionshipAccompanied;
@@ -128,12 +171,23 @@ export const applyExtraction = (entry: IntakeEntry, stage: IntakeStage, result: 
       : entry.turns,
   };
 
-  if (stage.kind === 'opening' && result.nothingInPhase) return { entry: next, outcome: 'nothing' };
+  if (result.nothingInPhase && (stage.kind === 'opening' || (stage.kind === 'field' && stage.field === 'drinks'))) {
+    return { entry: next, outcome: 'nothing' };
+  }
 
   const given = (Object.keys(result.updates) as IntakeFieldId[]).filter(id => hasValue(result.updates[id]));
   // Everything the participant stated is finished, except the foods and drinks that are checked for precision.
   for (const id of given.filter(field => !isFoodField(field))) next = settleField(next, id);
 
+  if (stage.kind === 'detail' && result.nothingMore) {
+    next = {
+      ...next,
+      fields: { ...next.fields, [stage.field]: entry.fields[stage.field] },
+      details: withoutDetail(next.details, stage.field),
+      settled: [...new Set([...next.settled, stage.field])],
+    };
+    return { entry: next, outcome: pendingField(next) ? 'continue' : 'complete' };
+  }
   if (result.needsClarification) return { entry: next, outcome: 'clarify' };
 
   const checked = stage.kind === 'detail' ? [stage.field] : given.filter(isFoodField);
