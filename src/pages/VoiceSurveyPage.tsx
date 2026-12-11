@@ -296,7 +296,7 @@ const VoiceSurveyPage: React.FC<VoiceSurveyPageProps> = ({ authToken, selectedMa
     stageQuestionGroups
       ? [step.intro, step.text].filter(Boolean).join(' ')
       : step.spokenText
-        ? stepSpeech(step, step.spokenText)
+      ? step.spokenText
         : currentQuestion,
     step.spokenHint,
   ].filter(Boolean).join(' ');
@@ -425,7 +425,7 @@ const VoiceSurveyPage: React.FC<VoiceSurveyPageProps> = ({ authToken, selectedMa
       if (RECALL_ENABLED && step.id === '8') {
         recallPrepSpeeches.forEach(text => preloadNarration(text, 'fr', voiceMascot, authToken));
         preloadNarration(stageSpeech(emptyIntake(), true, 'early'), 'fr', voiceMascot, authToken);
-      } else if (nextStep) preloadNarration(stepSpeech(nextStep), 'fr', voiceMascot, authToken);
+      } else if (nextStep) preloadNarration(nextStep.spokenText ?? stepSpeech(nextStep), 'fr', voiceMascot, authToken);
     }
   }, [aiEnabled, authToken, phase, questionIndex, step.id, voiceMascot]);
 
@@ -560,9 +560,19 @@ const VoiceSurveyPage: React.FC<VoiceSurveyPageProps> = ({ authToken, selectedMa
     if (conversationState === 'speaking') setConversationState('listening');
   };
 
+  const isGroupDisabled = (group: PresetGroup, selections = selectedOptions) =>
+    Boolean(group.disabledBy && selections[group.disabledBy.groupId]?.includes(group.disabledBy.option));
+  const clearDisabledGroupSelections = (selections: Record<string, string[]>) => {
+    const updated = { ...selections };
+    for (const group of step.groups) {
+      if (isGroupDisabled(group, updated)) delete updated[group.id];
+    }
+    return updated;
+  };
+
   const setSelection = (key: string, values: string[]) => {
     interruptNarration();
-    setSelectedOptions(current => ({ ...current, [key]: values }));
+    setSelectedOptions(current => clearDisabledGroupSelections({ ...current, [key]: values }));
     setRequiresRepeat(false);
   };
 
@@ -639,6 +649,7 @@ const VoiceSurveyPage: React.FC<VoiceSurveyPageProps> = ({ authToken, selectedMa
         wideImages={group.wideImages}
         maxSelections={group.maxSelections}
         highlighted={highlightedOption}
+        disabled={isGroupDisabled(group)}
         onChange={values => setSelection(group.id, values)}
       />
     </React.Fragment>
@@ -870,7 +881,7 @@ const VoiceSurveyPage: React.FC<VoiceSurveyPageProps> = ({ authToken, selectedMa
           fields={displayedIntake.fields}
           visible={visibleFields(displayedIntake)}
           active={answerableFields(displayedIntake)}
-          details={displayedIntake.details}
+          details={displayedIntake.foodDetailsDecision === 'yes' ? displayedIntake.details : {}}
           drafts={intakeDrafts}
           busy={busy}
           // Declared further down than the point where this is rendered, so they are only referenced when clicked.
@@ -966,6 +977,7 @@ const VoiceSurveyPage: React.FC<VoiceSurveyPageProps> = ({ authToken, selectedMa
         expected: step.expected,
         maxFollowUps: step.maxFollowUps,
         followUpsDone,
+        acceptAnyAnswer: step.acceptAnyAnswer,
         numeric: step.numeric,
         allowedValues: step.allowedValues,
         list: step.list,
@@ -1030,7 +1042,7 @@ const VoiceSurveyPage: React.FC<VoiceSurveyPageProps> = ({ authToken, selectedMa
         });
       }
       if (!needsRepeat && matchedGroups) {
-        setSelectedOptions(current => ({ ...current, ...matchedGroups }));
+        setSelectedOptions(current => clearDisabledGroupSelections({ ...current, ...matchedGroups }));
         setParentOccupations(current => {
           const updated = { ...current };
           for (const role of parentRoleNames) {
@@ -1236,7 +1248,6 @@ const VoiceSurveyPage: React.FC<VoiceSurveyPageProps> = ({ authToken, selectedMa
       ...(stage.kind === 'opening' ? {} : { targetField: stage.field }),
       record: currentIntake.fields,
       fields: intakeFields,
-      detailRounds: currentIntake.detailRounds,
     }));
     setConversationState('thinking');
     setError('');
@@ -1653,9 +1664,18 @@ const VoiceSurveyPage: React.FC<VoiceSurveyPageProps> = ({ authToken, selectedMa
     setQuestionIndex(next);
   };
 
+  const canAdvanceOptionalActivities = phase === 'intake'
+    && aiEnabled
+    && pendingIntakeField === 'activities'
+    && !awaitingYesNoDecision
+    && !prepActive
+    && !selectedIntake
+    && !pendingIntakeAcknowledgment;
+
   const handleNext = () => {
     if (phase === 'intake') {
       if (!aiEnabled) handleFormNext();
+      else if (canAdvanceOptionalActivities) advanceIntake(settleField(currentIntake, 'activities'));
       return;
     }
     if (phase === 'questions') {
@@ -1762,8 +1782,11 @@ const VoiceSurveyPage: React.FC<VoiceSurveyPageProps> = ({ authToken, selectedMa
     );
   }
 
-  const missingRequired = phase === 'questions' && step.groups.some(group => group.required && !(selectedOptions[group.id]?.length));
-  const nextDisabled = !hasCurrentAnswer || missingRequired || requiresRepeat || !['speaking', 'ready', 'listening'].includes(conversationState);
+  const missingRequired = phase === 'questions' && step.groups.some(group => group.required && !isGroupDisabled(group) && !(selectedOptions[group.id]?.length));
+  const nextDisabled = (!hasCurrentAnswer && !canAdvanceOptionalActivities)
+    || missingRequired
+    || (requiresRepeat && !canAdvanceOptionalActivities)
+    || !['speaking', 'ready', 'listening'].includes(conversationState);
 
   // Before the child clicks on the first moment of the day, there is nothing to answer yet.
   const showVoiceControls = aiEnabled && !prepActive && !pendingIntakeAcknowledgment;

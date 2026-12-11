@@ -72,12 +72,13 @@ interface PresetChoicesProps {
   wideImages?: boolean;
   maxSelections?: number;
   highlighted?: string;
+  disabled?: boolean;
   onChange: (values: string[]) => void;
 }
 
-export const PresetChoices: React.FC<PresetChoicesProps> = ({ name, options, values, multiple = false, exclusiveOption, lockedOption, images, wideImages = false, maxSelections, highlighted, onChange }) => (
+export const PresetChoices: React.FC<PresetChoicesProps> = ({ name, options, values, multiple = false, exclusiveOption, lockedOption, images, wideImages = false, maxSelections, highlighted, disabled = false, onChange }) => (
   images ? (
-    <div role={multiple ? 'group' : 'radiogroup'} aria-label={name} style={{ ...surveyStyles.scale, ...(wideImages ? surveyStyles.scaleWide : {}) }}>
+    <div role={multiple ? 'group' : 'radiogroup'} aria-label={name} aria-disabled={disabled} style={{ ...surveyStyles.scale, ...(wideImages ? surveyStyles.scaleWide : {}) }}>
       {options.map(option => {
         const checked = values.includes(option);
         const isHighlighted = highlighted === option;
@@ -88,13 +89,15 @@ export const PresetChoices: React.FC<PresetChoicesProps> = ({ name, options, val
             type="button"
             role={multiple ? 'checkbox' : 'radio'}
             aria-checked={checked}
-            aria-disabled={full}
+            aria-disabled={disabled || full}
+            disabled={disabled}
             onClick={() => {
+              if (disabled) return;
               if (!multiple) onChange([option]);
               else if (checked) onChange(values.filter(value => value !== option));
               else if (!full) onChange([...values, option]);
             }}
-            style={{ ...surveyStyles.scaleItem, ...(checked ? surveyStyles.scaleItemChecked : {}), ...(isHighlighted ? surveyStyles.scaleItemHighlighted : {}), ...(full ? surveyStyles.scaleItemFull : {}) }}
+            style={{ ...surveyStyles.scaleItem, ...(checked ? surveyStyles.scaleItemChecked : {}), ...(isHighlighted ? surveyStyles.scaleItemHighlighted : {}), ...(full ? surveyStyles.scaleItemFull : {}), ...(disabled ? surveyStyles.disabledButton : {}) }}
           >
             {images[option] && <img src={images[option]} alt="" aria-hidden="true" style={wideImages ? surveyStyles.scaleImageWide : surveyStyles.scaleImage} />}
             <span style={surveyStyles.scaleLabel}>{option}</span>
@@ -103,7 +106,7 @@ export const PresetChoices: React.FC<PresetChoicesProps> = ({ name, options, val
       })}
     </div>
   ) : (
-  <fieldset style={surveyStyles.presetGroup}>
+  <fieldset disabled={disabled} style={{ ...surveyStyles.presetGroup, ...(disabled ? surveyStyles.disabledButton : {}) }}>
     {options.map(option => {
       const locked = option === lockedOption;
       const checked = locked || values.includes(option);

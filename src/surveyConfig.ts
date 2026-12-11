@@ -22,6 +22,7 @@ export interface PresetGroup {
   question?: string;
   // The page cannot be validated until this group is answered.
   required?: boolean;
+  disabledBy?: { groupId: string; option: string };
 }
 
 export interface AnswerLite {
@@ -54,6 +55,7 @@ export interface SurveyStep {
   expected: string;
   guidance: string;
   maxFollowUps: number;
+  acceptAnyAnswer?: boolean;
   numeric?: { min: number; max: number; message: string };
   allowedValues?: string[];
   list?: { max: number };
@@ -167,7 +169,7 @@ export const intakeFields: IntakeField[] = [
   { id: 'time', label: 'Heure', icon: '🕒', kind: 'text', question: 'À quelle heure ?', guidance: 'Heure approximative ou précise de la prise, retranscrite telle que dite par le répondant (par exemple « vers 7 heures »). Ne jamais déduire une heure.' },
   { id: 'solids', label: 'Aliments', icon: '🍽️', kind: 'text', question: 'Qu’as-tu mangé ? N’oublie pas les accompagnements !', guidance: 'Tous les aliments solides et accompagnements explicitement cités, avec les précisions données. Une prise sans aliment solide est possible : accepter « rien » (retranscrire « rien »). Ne pas inventer la composition d’un plat.' },
   { id: 'drinks', label: 'Boissons', icon: '🥤', kind: 'text', question: 'Qu’as-tu bu ?', guidance: 'Boisson(s) explicitement citée(s). Une prise sans boisson est possible : accepter « rien » (retranscrire « rien »). Ne pas déduire une boisson à partir des aliments.' },
-  { id: 'name', label: 'Nom du moment', icon: '🏷️', kind: 'text', question: 'Comment appelles-tu ce moment ? (Petit-déjeuner, déjeuner, goûter, grignotage…)', guidance: 'Accepter toute réponse non vide telle quelle, avec les mots exacts du répondant, même si ce n’est pas un nom de repas conventionnel. Ne jamais déduire « petit-déjeuner », « déjeuner », « goûter », « dîner » à partir de l’heure ou des aliments.' },
+  { id: 'name', label: 'Nom du moment', icon: '🏷️', kind: 'text', question: 'Comment appelles-tu ce moment ?', guidance: 'Accepter toute réponse non vide telle quelle, avec les mots exacts du répondant, même si ce n’est pas un nom de repas conventionnel. Ne jamais déduire « petit-déjeuner », « déjeuner », « goûter », « dîner » à partir de l’heure ou des aliments.' },
   { id: 'place', label: 'Lieu', icon: '📍', kind: 'single', options: placeOptions, question: 'Où étais-tu ?', guidance: 'Une modalité uniquement si le lieu a été explicitement donné : « Autre » pour un lieu qui n’est dans aucune autre modalité. Ne pas recoder un lieu ambigu à sa place.' },
   { id: 'companionship', label: 'Seul(e) ou accompagné(e)', icon: '👥', kind: 'single', options: companionshipOptions, question: 'Tu étais seul(e) ou avec quelqu’un ?', guidance: '« Seul(e) » ou « Accompagné(e) » uniquement si explicitement dit. L’identité des personnes n’est pas demandée.' },
   { id: 'companions', label: 'Avec qui', icon: '👥', kind: 'multi', options: companionOptions, question: 'Avec qui ? Plusieurs choix sont possibles.', guidance: 'Uniquement si le répondant était accompagné(e) : toutes les modalités explicitement citées (« Autre famille » pour un autre membre de la famille, « Autre » pour une autre personne). Ne pas interpréter à sa place.' },
@@ -204,7 +206,10 @@ export const consentParagraphs = (mascot: Mascot) => [
   'Le questionnaire dure environ 30 minutes.',
 ];
 
-export const consentIntroSpeech = (mascot: Mascot) => consentParagraphs(mascot).join('\n\n');
+export const consentIntroSpeech = (mascot: Mascot) => {
+  const [greeting, introduction, ...paragraphs] = consentParagraphs(mascot);
+  return [`${greeting} ${introduction}`, ...paragraphs].join('\n\n');
+};
 // The voice spells "OR-ALIM" letter by letter, so the spoken text writes the name as one word.
 export const consentQuestionSpeech = [aiConsentQuestion.replace('OR-ALIM', 'ORALIM'), consentYesOption, consentNoOption].join('\n\n');
 export const CONSENT_PAUSE_MS = 2000;
@@ -334,7 +339,6 @@ export const isDeclineAnswer = (text: string) => {
 const listGuidance = 'Recueillir les éléments cités : un seul suffit, c’est une réponse valide (relevant=true). L’objectif est d’en obtenir jusqu’à trois. Si moins de trois sont cités, c’est une relance (followUp=true) : demander si le répondant souhaite en ajouter, sans jamais l’exiger. Si le répondant dit qu’il n’a rien à ajouter (par exemple « non » ou « c’est tout »), garder sa réponse telle quelle avec relevant=true et followUp=false. Si plus de trois sont cités spontanément, c’est aussi une relance (followUp=true) : lui demander lesquels il souhaite retenir parmi les trois, sans sélectionner à sa place. Une fois trois éléments obtenus, ne plus relancer.';
 const listFollowUps = ['Veux-tu en ajouter un autre ?', 'Peux-tu en choisir trois seulement ?'];
 const listRules: Partial<SurveyStep> = { maxFollowUps: 2, list: { max: 3 }, followUps: listFollowUps };
-const openGuidance = 'Recueillir la réponse telle qu’elle est formulée par le répondant. Si la réponse est très courte, vague ou difficile à comprendre, effectuer une seule relance neutre : « Tu peux m’en dire un peu plus ? ». Ne pas interpréter, catégoriser, compléter ou suggérer de réponse.';
 
 const single = (id: string, number: number, text: string, options: string[], expected: string, guidance: string, extra: Partial<SurveyStep> = {}, shuffle = false): SurveyStep => ({
   id, number, label: id, text, ui: 'choices', groups: [{ id: `q${id}`, label: text, options, ...(shuffle ? { shuffle } : {}) }], expected, guidance, maxFollowUps: 0, ...extra,
@@ -368,13 +372,13 @@ export const surveySteps: SurveyStep[] = [
     followUps: ['Pour quelle raison ?', 'Peux-tu préciser lesquels ?'],
   }),
   ...foods.map((food, index): SurveyStep => ({
-    id: `11${food.key}`, number: 11, label: `11${letter(index)}`, text: `Dis-moi si tu consommes ${food.ask}.`, spokenText: index === 0 ? undefined : `Et ${food.ask.replace(/^des /, 'les ')}`, ui: 'choices',
+    id: `11${food.key}`, number: 11, label: `11${letter(index)}`, text: `Dis-moi si tu consommes ${food.ask}.`, spokenText: index === 0 ? undefined : `Et ${food.ask.replace(/^des /, 'les ')} ?`, ui: 'choices',
     intro: index === 0 ? '« Je vais te citer quelques aliments et boissons. Pour chacun, dis-moi à quelle fréquence tu en consommes. »' : undefined,
     readOptions: index === 0,
     // The situations are asked on the same page, below the frequency, and are always visible.
     groups: [
       { id: `q11${food.key}`, label: food.name, options: consumptionOptions, images: frequencyImages, required: true },
-      { id: `q11${food.key}-situations`, label: `Situations de consommation : ${food.name}`, question: situationsQuestion, options: situationOptions, images: situationImages, multiple: true, required: true },
+      { id: `q11${food.key}-situations`, label: `Situations de consommation : ${food.name}`, question: situationsQuestion, options: situationOptions, images: situationImages, multiple: true, required: true, disabledBy: { groupId: `q11${food.key}`, option: NEVER } },
     ],
     textPrompt: { label: situationsOtherSpeech, speech: situationsOtherSpeech, when: selections => Boolean(selections[`q11${food.key}-situations`]?.includes('Autre')) },
     image: { src: food.image, alt: food.name },
@@ -395,7 +399,7 @@ export const surveySteps: SurveyStep[] = [
     groups: [{ id: `q12${letter(index)}`, label: script.replace(/ \?$/, ''), options: difficultyOptions, images: difficultyImages }],
     expected: 'Une réponse', guidance: 'Attendre une réponse parmi les 6 modalités (très difficile, difficile, ni difficile ni facile, facile, très facile, je n’en consomme pas). Les rappeler si la réponse ne correspond pas clairement à l’une d’elles.', maxFollowUps: 0,
   })),
-  open('13', 13, 'Pour toi, qu’est-ce que ça veut dire « bien manger » ? Dis-le avec tes propres mots.', 'Représentation personnelle de « bien manger »', `${openGuidance} Relance possible : « Qu’est-ce que tu veux dire par là ? ».`, { maxFollowUps: 1, followUps: ['Qu’est-ce que tu veux dire par là ?'] }),
+  open('13', 13, 'Pour toi, qu’est-ce que ça veut dire « bien manger » ? Dis-le avec tes propres mots.', 'Représentation personnelle de « bien manger »', 'Accepter toute réponse transcrite telle quelle, sans demander de précision ni faire répéter.', { acceptAnyAnswer: true }),
   open('14', 14, 'Pour toi, qu’est-ce qu’il y a dans un bon repas ? Décris ce qu’il y a dans ton assiette.', 'Composition d’un « bon repas » selon le répondant : le contenu de l’assiette', 'Le répondant doit décrire le contenu de l’assiette. Dès qu’il cite au moins un aliment ou une boisson concret (même une liste courte, par exemple « du riz, du poulet et des légumes »), la composition est donnée : accepter la réponse, ne pas relancer, ne pas demander de compléter. Relancer une seule fois, uniquement si aucune composition d’assiette n’est donnée : réponse générale ou abstraite sans aucun aliment (par exemple « équilibré », « sain », « bon », « manger bien »). Ne pas suggérer d’aliments. Ne pas interpréter ni compléter la composition à la place du répondant.', { maxFollowUps: 1, followUps: ['Qu’est-ce qu’il y aurait dans l’assiette ?'] }),
   open('15', 15, 'Selon toi, y a-t-il des aliments qui sont bons pour être en bonne santé ? Si oui, peux-tu m’en citer jusqu’à trois maximum ?', 'Jusqu’à 3 aliments considérés comme bons pour être en bonne santé', listGuidance, listRules),
   open('16', 16, 'Selon toi, y a-t-il des aliments qu’il faut limiter pour être en bonne santé ? Si oui, peux-tu m’en citer jusqu’à trois maximum ?', 'Jusqu’à 3 aliments dont la consommation devrait être limitée pour être en bonne santé', listGuidance, listRules),
@@ -416,9 +420,7 @@ export const surveySteps: SurveyStep[] = [
   }),
   {
     id: '20', number: 20, label: '20', ui: 'choices',
-    text: 'À part le goût des repas, quels sont les deux premiers mots qui te viennent à l’esprit quand tu penses à la cantine de ton collège ?',
-    hint: 'Tu peux choisir 3 réponses au maximum.',
-    spokenHint: 'Tu peux choisir 3 réponses au maximum.',
+    text: 'À part le goût des repas, à quoi te fais penser la cantine ? Tu peux choisir jusqu’à trois images maximum ou sélectionne « Autre » et précise ta réponse.',
     groups: [{ id: 'q20', label: 'Ce qui vient à l’esprit à propos de la cantine', options: canteenImpressions, images: canteenImpressionImages, wideImages: true, multiple: true, maxSelections: 3 }],
     textPrompt: {
       label: 'Autre, précise !',

@@ -283,7 +283,7 @@ export const IntakeBlock: React.FC<IntakeBlockProps> = ({ phase, recorded, recor
     );
   };
   // A question still to be answered takes a draft that is checked when it is validated; the finished ones are corrected directly.
-  const textRow = (id: IntakeFieldId, icon: string, title: string, hint: string | undefined) => {
+  const textRow = (id: IntakeFieldId, icon: string, title: string, hint?: string) => {
     const asking = active.includes(id);
     const detail = id === 'solids' || id === 'drinks' ? details[id] : undefined;
     return (
@@ -447,7 +447,7 @@ export const IntakeBlock: React.FC<IntakeBlockProps> = ({ phase, recorded, recor
           {shows('solids') && textRow('solids', '🍽️', 'Qu’as-tu mangé ?', '(aliments solides)')}
           {shows('drinks') && textRow('drinks', '🥤', 'Qu’as-tu bu ?', '(boissons)')}
           {shows('time') && timeRow()}
-          {shows('name') && textRow('name', '🏷️', 'Comment appelles-tu ce moment ?', '(Petit-déjeuner, déjeuner, goûter, grignotage…)')}
+          {shows('name') && textRow('name', '🏷️', 'Comment appelles-tu ce moment ?')}
           {shows('place') && (
             <div style={styles.blockRow}>
               <span style={styles.blockIcon} aria-hidden="true">📍</span>
@@ -487,7 +487,6 @@ export const IntakeBlock: React.FC<IntakeBlockProps> = ({ phase, recorded, recor
               <div style={styles.blockQuestion}>
                 <span><strong>Pendant que tu mangeais ou buvais, tu faisais autre chose ?</strong><small style={styles.blockHint}> (plusieurs choix possibles)</small></span>
                 {multiTiles('activities', activityTiles, activityNone)}
-                {confirmChoices('activities')}
               </div>
             </div>
           )}
@@ -528,11 +527,11 @@ const styles: Record<string, React.CSSProperties> = {
   detailBox: { display: 'flex', flexDirection: 'column', gap: '0.3rem', padding: '0.4rem 0.5rem', borderLeft: '3px solid #e8590c', borderRadius: 6, background: '#fff1e0' },
   detailQuestion: { fontWeight: 700 },
   tiles: { display: 'flex', flexWrap: 'wrap', gap: '0.4rem' },
-  blockActions: { display: 'flex', flexWrap: 'wrap', gap: '0.6rem', padding: '0.7rem' },
-  addButton: { flex: '1 1 14rem', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.6rem', minHeight: 56, padding: '0.5rem 0.8rem', border: '1px solid #4c8ed9', borderRadius: 12, background: '#dbeafe', color: '#12385f', font: 'inherit', fontWeight: 800, cursor: 'pointer' },
-  nothingButton: { flex: '1 1 14rem', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.6rem', minHeight: 56, padding: '0.5rem 0.8rem', border: '1px solid #c9c9c9', borderRadius: 12, background: '#fff', color: '#332d1c', font: 'inherit', fontWeight: 800, cursor: 'pointer' },
+  blockActions: { display: 'flex', flexWrap: 'wrap', gap: '0.5rem', padding: '0.7rem' },
+  addButton: { flex: '1 1 14rem', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.4rem', minHeight: 44, padding: '0.55rem 0.75rem', border: 0, borderRadius: 8, background: '#ffc000', color: '#332d1c', font: 'inherit', fontSize: '0.95rem', fontWeight: 800, cursor: 'pointer' },
+  nothingButton: { flex: '1 1 14rem', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.4rem', minHeight: 44, padding: '0.55rem 0.75rem', border: '1px solid #8b6e15', borderRadius: 8, background: '#fff4cc', color: '#332d1c', font: 'inherit', fontSize: '0.95rem', fontWeight: 800, cursor: 'pointer' },
   buttonDisabled: { opacity: 0.45, cursor: 'not-allowed' },
-  actionIcon: { fontSize: '1.5rem', lineHeight: 1, fontFamily: '"Noto Color Emoji", "Apple Color Emoji", "Segoe UI Emoji", sans-serif' },
+  actionIcon: { fontSize: '1.1rem', lineHeight: 1, fontFamily: '"Noto Color Emoji", "Apple Color Emoji", "Segoe UI Emoji", sans-serif' },
   tile: { display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '0.15rem', minWidth: 72, padding: '0.4rem 0.5rem', border: '1px solid #d9c98d', borderRadius: 8, background: '#fff', color: '#332d1c', font: 'inherit', fontSize: '0.75rem', fontWeight: 700, textAlign: 'center', cursor: 'pointer' },
   tileChecked: { borderColor: '#e8590c', background: '#fff1e0', boxShadow: '0 0 0 2px rgba(232,89,12,0.35)' },
   tileIcon: { fontSize: '1.4rem', lineHeight: 1.2, fontFamily: '"Noto Color Emoji", "Apple Color Emoji", "Segoe UI Emoji", sans-serif' },

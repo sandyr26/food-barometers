@@ -24,11 +24,10 @@ export interface IntakeEntry {
   fields: IntakeRecord;
   // Fields the participant could not or did not want to give.
   skipped: IntakeFieldId[];
-  // Fields that are finished: answered and, for foods and drinks, precise enough.
+  // Fields that are finished.
   settled: IntakeFieldId[];
-  // The precision still expected about foods or drinks, and how many times it was asked.
+  // Optional follow-up prompts after the participant asks to add more food or drink details.
   details: FoodDetails;
-  detailRounds: Partial<Record<FoodFieldId, number>>;
   heard: string[];
   turns: IntakeTurn[];
   // Part of the day the occasion was recorded in.
@@ -54,10 +53,10 @@ export interface IntakeExtraction {
 // 'nothing' is nothing eaten or drunk in this part of the day; 'endOfDay' ends the whole recall.
 export type IntakeOutcome = 'continue' | 'complete' | 'nothing' | 'endOfDay' | 'clarify';
 
-// Foods and drinks come first and must be precise; the other details are then asked one at a time.
+// Foods and drinks come first; the other details are then asked one at a time.
 export const intakeFlow: IntakeFieldId[] = ['solids', 'drinks', 'time', 'name', 'place', 'companionship', 'companions', 'activities'];
 
-export const emptyIntake = (): IntakeEntry => ({ fields: {}, skipped: [], settled: [], details: {}, detailRounds: {}, heard: [], turns: [] });
+export const emptyIntake = (): IntakeEntry => ({ fields: {}, skipped: [], settled: [], details: {}, heard: [], turns: [] });
 
 const hasValue = (value: string | string[] | undefined) => (Array.isArray(value) ? value.length > 0 : Boolean(value?.trim()));
 
@@ -107,7 +106,9 @@ export const needsFoodDetailsDecision = (entry: IntakeEntry) => (
 
 // Only someone who was with other people has anybody to name.
 const isNeeded = (entry: IntakeEntry, id: IntakeFieldId) => id !== 'companions' || entry.fields.companionship === companionshipAccompanied;
-const isDone = (entry: IntakeEntry, id: IntakeFieldId) => entry.settled.includes(id) || entry.skipped.includes(id);
+const isDone = (entry: IntakeEntry, id: IntakeFieldId) => entry.settled.includes(id)
+  || entry.skipped.includes(id)
+  || (isFoodField(id) && entry.foodDetailsDecision !== 'yes' && hasValue(entry.fields[id]) && Boolean(entry.details[id]));
 
 export const pendingField = (entry: IntakeEntry) => intakeFlow.find(id => isNeeded(entry, id) && !isDone(entry, id));
 
@@ -127,9 +128,11 @@ export const answerableFields = (entry: IntakeEntry): IntakeFieldId[] => {
 
 const isUntouched = (entry: IntakeEntry) => entry.heard.length === 0 && entry.settled.length === 0 && entry.skipped.length === 0 && Object.keys(entry.fields).length === 0;
 
-// The stage of an answer given for one field: a precision when one is expected for it, otherwise the question of the field.
+// Food details are only requested after the participant explicitly opts into adding them.
 export const stageForField = (entry: IntakeEntry, field: IntakeFieldId): IntakeStage => (
-  isFoodField(field) && entry.details[field] ? { kind: 'detail', field } : { kind: 'field', field }
+  isFoodField(field) && entry.foodDetailsDecision === 'yes' && entry.details[field]
+    ? { kind: 'detail', field }
+    : { kind: 'field', field }
 );
 
 export const intakeStageOf = (entry: IntakeEntry): IntakeStage => {
@@ -164,7 +167,6 @@ export const applyExtraction = (entry: IntakeEntry, stage: IntakeStage, result: 
     skipped: [...entry.skipped],
     settled: [...entry.settled],
     details: { ...entry.details },
-    detailRounds: { ...entry.detailRounds },
     heard: result.transcript ? [...entry.heard, result.transcript] : entry.heard,
     turns: result.transcript || result.reply
       ? [...entry.turns, { stage: stage.kind, transcript: result.transcript, reply: result.reply ?? '', updates: result.updates, at: new Date().toISOString() }]
@@ -176,7 +178,7 @@ export const applyExtraction = (entry: IntakeEntry, stage: IntakeStage, result: 
   }
 
   const given = (Object.keys(result.updates) as IntakeFieldId[]).filter(id => hasValue(result.updates[id]));
-  // Everything the participant stated is finished, except the foods and drinks that are checked for precision.
+  // Every food or drink the participant reports is accepted without a precision confirmation.
   for (const id of given.filter(field => !isFoodField(field))) next = settleField(next, id);
 
   if (stage.kind === 'detail' && result.nothingMore) {
@@ -192,18 +194,8 @@ export const applyExtraction = (entry: IntakeEntry, stage: IntakeStage, result: 
 
   const checked = stage.kind === 'detail' ? [stage.field] : given.filter(isFoodField);
   for (const id of checked) {
-    const question = result.details?.[id];
-    if (question) {
-      next = {
-        ...next,
-        settled: next.settled.filter(settled => settled !== id),
-        details: { ...next.details, [id]: question },
-        detailRounds: { ...next.detailRounds, [id]: (next.detailRounds[id] ?? 0) + 1 },
-      };
-    } else {
-      next = { ...next, details: withoutDetail(next.details, id) };
-      if (hasValue(next.fields[id])) next = settleField(next, id);
-    }
+    next = { ...next, details: withoutDetail(next.details, id) };
+    if (hasValue(next.fields[id])) next = settleField(next, id);
   }
 
   // « Je ne sais pas » to the question about a field: it is recorded as not given.
